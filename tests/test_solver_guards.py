@@ -394,7 +394,8 @@ def test_probe_grid_sizes_kill_aliased_orders():
 def _fem_cell(theta=0.0, pol="y"):
     """A 2-layer gold/air cell on a coarse-but-CONVERGED mesh (the audit's own p20 census cell at
     0.6x maxh: R = 0.9595 there vs 0.9590 at 0.4x, and it emits zero quality warnings). Returns
-    (geo, eps_cf, OpticalSpec)."""
+    (geo, eps_cf, OpticalSpec). (2026-11: those R values carried the PML-reflection bias of the old
+    s/x-pol extraction; the self-normalised extraction gives 0.9807 at 0.6x vs the analytic 0.9810.)"""
     pytest.importorskip("ngsolve")
     from dynameta.materials import Material, MaterialRegistry, ConstantOptical
     from dynameta.geometry import UnitCell, Stack, Layer, Design
@@ -566,7 +567,11 @@ def test_f15_ordinary_solve_is_quiet_and_reports_its_fit_quality():
         res = S.solve_fem(geo, 1200e-9, eps_cf, opt, order=2)
     diag = [w for w in rec if issubclass(w.category, S.FEMDiagnosticWarning)]
     assert not diag, [str(w.message) for w in diag]
-    assert res.R == pytest.approx(0.959, abs=0.015)              # opaque 200 nm gold film
+    # opaque 200 nm gold film. Re-centred 2026-11 from 0.959: the analytic film reflectance is
+    # 0.98095, and the old s/x-pol extraction (r = R0 + c_up) carried the reflection of the 400 nm PML
+    # (round trip exp(-2 k0 d) = 0.015 at 1200 nm), which put it at 0.9595; the self-normalised
+    # r = (R0 + c_up) / (1 + c_down) gives 0.98066 (|dR| 3e-4 vs analytic).
+    assert res.R == pytest.approx(0.981, abs=0.015)
     assert 0.0 < res.fit_relres < 0.1 * S._FIT_RELRES_WARN
 
 
@@ -947,7 +952,11 @@ def test_s6_17_batched_cell_average_is_bitwise_the_point_by_point_loop(monkeypat
     """audit S6-17: _cell_average now locates + evaluates each probe plane in ONE batched NGSolve
     call. Pinned BIT-FOR-BIT against the old Python double loop (re-implemented here verbatim) on
     a GridFunction and on an E_bg + gfu CoefficientFunction, for a real and a complex projection
-    and zero / non-zero Bloch demodulation. Measured 3.1-4.3x per call (24 x 24: 67 -> 16 ms)."""
+    and zero / non-zero Bloch demodulation. Measured 3.1-4.3x per call (24 x 24: 67 -> 16 ms).
+
+    2026-11: the point-sample average this pins is now `_cell_average_sampled` (kept as the
+    dense-sampling reference); `_cell_average` itself integrates each plane exactly (see
+    tests/test_zero_order_extraction.py). The off-mesh refusal below applies to both."""
     pytest.importorskip("ngsolve")
     import ngsolve as ng
     from dynameta.optics import solver as S
@@ -976,12 +985,14 @@ def test_s6_17_batched_cell_average_is_bitwise_the_point_by_point_loop(monkeypat
         for field in (g, cf):
             for proj, kx, ky in (((1.0, 0.0, 0.0), 0.0, 0.0), ((0.3 + 0.1j, 0.95, 0.0), 0.004, 0.001),
                                  (np.array([0.2 - 0.7j, 0.1j, 1.0 + 0j]), 0.0, 0.002)):
-                new = S._cell_average(geo.mesh, field, zp, 400.0, 400.0, proj, kx, ky, kz_med=1.0)
+                new = S._cell_average_sampled(geo.mesh, field, zp, 400.0, 400.0, proj, kx, ky,
+                                              kz_med=1.0)
                 assert np.array_equal(new, old_loop(field, proj, kx, ky, n)), (n, proj, kx, ky)
     # a plane entirely OFF the mesh still fails loudly (OPT-7/F6), not with a silent 0+0j
-    with pytest.raises(RuntimeError, match="no valid field samples"):
-        S._cell_average(geo.mesh, g, np.array([1.0e7]), 400.0, 400.0, (1.0, 0.0, 0.0), 0.0, 0.0,
-                        kz_med=1.0)
+    for avg in (S._cell_average_sampled, S._cell_average):
+        with pytest.raises(RuntimeError, match="no valid field samples"):
+            avg(geo.mesh, g, np.array([1.0e7]), 400.0, 400.0, (1.0, 0.0, 0.0), 0.0, 0.0,
+                kz_med=1.0)
 
 
 def test_s6_18_absorption_diagnostics_integrate_ONCE_and_split_exactly(monkeypatch):
