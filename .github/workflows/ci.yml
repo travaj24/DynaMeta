@@ -464,7 +464,7 @@ jobs:
             tests/test_rcwa_auto_formulation.py tests/test_fem_2d_tm_shared_kz.py \
             tests/test_quantum_film_cell.py tests/test_pmm_tensor_layer.py \
             tests/test_cross_route_uniform_film.py tests/test_fem_2d_tm_review_fixes.py \
-            tests/test_lumenairy_feature_detection.py
+            tests/test_lumenairy_feature_detection.py tests/test_zero_order_extraction.py
       - name: Run the FEM/DEVSIM validation smoke subset
         # The solver-backed oracles the smoke tier cannot reach at all (run_all's SMOKE set is
         # pure-numpy by construction). These two tokens select THREE scripts -- electrostatics_fem

@@ -285,18 +285,44 @@ def _mirror_dR(pml_thk_m, lam):
         geo = LayeredOpticalBuilder(d).build()
     ebr = {r: EpsField(scalar=complex(reg.get(geo.material_by_region[r]).eps(lam)))
            for r in geo.mesh.GetMaterials()}
-    res = S.solve_fem(geo, lam, assemble_eps_cf(geo, ebr), _opt(), order=2, n_super=1.0 + 0j,
-                      n_sub=1.5 + 0j, diagnostics=False)
+    calls = []
+    orig = S._cell_average
+
+    def rec(mesh, field, z, *a, **k):
+        calls.append((field, np.array(z, dtype=float), a))
+        return orig(mesh, field, z, *a, **k)
+    S._cell_average = rec
+    try:
+        res = S.solve_fem(geo, lam, assemble_eps_cf(geo, ebr), _opt(), order=2, n_super=1.0 + 0j,
+                          n_sub=1.5 + 0j, diagnostics=False)
+    finally:
+        S._cell_average = orig
     R_tmm = stack_rta(1.0, [(complex(np.sqrt(-90 + 10j)), 100e-9)], 1.5, lam)[0]
-    return abs(res.R - R_tmm)
+    # the PRE-2026-11 x-pol form on the same field: r = R0 + c_up (the fitted down-going scattered wave
+    # -- the PML's back-reflection -- dropped)
+    field, zs, a = calls[0]
+    k0 = 2.0 * np.pi / (lam * 1e9)
+    vals = orig(geo.mesh, field, zs, *a)
+    M = np.column_stack([np.exp(1j * k0 * zs), np.exp(-1j * k0 * zs)])
+    c_up = np.linalg.lstsq(M, vals, rcond=None)[0][0]
+    z_int = geo.z_intervals_nm["substrate"][1]
+    R0 = (k0 - 1.5 * k0) / (k0 + 1.5 * k0) * np.exp(-2j * k0 * z_int)
+    return abs(res.R - R_tmm), abs(abs(R0 + c_up) ** 2 - R_tmm)
 
 
 def test_default_pml_matches_tmm_and_the_old_default_did_not():
     assert Mesh3DSpec().pml_thk_m == pytest.approx(1000e-9)
     lam = 1550e-9
-    new = _mirror_dR(Mesh3DSpec().pml_thk_m, lam)
-    old = _mirror_dR(400e-9, lam)
-    # the old default is LOAD-BEARINGLY wrong here (5.2e-2 measured), the new one clean (7.5e-6)
-    assert old > 1e-2, old
+    new, new_unnormalised = _mirror_dR(Mesh3DSpec().pml_thk_m, lam)
+    old, old_unnormalised = _mirror_dR(400e-9, lam)
+    # the old 400 nm default is LOAD-BEARINGLY wrong for the r = R0 + c_up extraction this test was
+    # written against (5.2e-2 measured), the 1000 nm one clean (7.5e-6)
+    assert old_unnormalised > 1e-2, old_unnormalised
+    assert new_unnormalised < 2e-3, new_unnormalised
+    # 2026-11: that error was the PML's back-reflection, which the self-normalised extraction
+    # r = (R0 + c_up) / (1 + c_down) divides out -- so solve_fem itself is now clean at BOTH
+    # thicknesses (measured 2.9e-4 at 400 nm). The default stays 1000 nm (the substrate-side PML
+    # reflection, which no superstrate ratio can remove, still falls with thickness).
+    assert old < 2e-3, old
     assert new < 2e-3, new
     assert math.isfinite(new)

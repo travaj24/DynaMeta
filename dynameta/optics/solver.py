@@ -298,6 +298,9 @@ def _direct_solve(a, f, gfu, fes, ls, *, cache=None, skey=None, mkey=None, eps_c
 # conservation (R+T ~ 1.17 at 60 deg), so both paths RAISE rather than return a silently-wrong
 # number. The sourced path only has k_par (not an OpticalSpec angle), so it compares SINES --
 # sin(theta) = |k_par| / (n_super k0) -- which avoids an asin round-trip re-raising at exactly the cap.
+# _ALIAS_DECAY_NEPERS / _PROBE_GRID_MAX size the point grid of _cell_average_sampled ONLY -- the
+# superseded point-sample average kept as a reference. Since 2026-11 every extraction path uses the
+# exact plane-section integral of _cell_average, which has no grid to size.
 # Suppression (in nepers) the probe grid must give the FIRST aliased Fourier order at the nearest
 # probe plane (audit F-10). e^-3 = 5%: the old rule only required the alias to be evanescent, which
 # near cutoff left it at 0.988 of its structure-face amplitude over the 50 nm standoff.
@@ -708,16 +711,15 @@ def solve_fem(geo: OpticalGeometry, lambda_m: float,
     substrate) transmission t/T. n_super/n_sub are the semi-infinite superstrate/
     substrate refractive indices = sqrt(eps).
 
-    R, T (and r/t) are the SPECULAR 0-ORDER (zeroth diffraction order) only -- the
-    _cell_average demodulates and laterally averages on a probe grid SIZED so that every
-    aliased Fourier order is evanescent AND DECAYED to e^-3 at the probe planes (audit C3-1: the
-    old fixed 6x6 grid aliased orders m = 0 (mod 6) into the coefficient at full weight for
-    period > 6*lambda/n cells and 6x1 supercells; propagating non-aliased orders always
-    averaged to zero. Audit F-10: "evanescent" alone is vacuous just past cutoff, where the
-    alias survives the standoff at 0.988). The grid size is CAPPED at _PROBE_GRID_MAX per
-    direction and warns above it -- a thin buffer makes the criterion ask for tens of points
-    per direction, which costs N^2 point evaluations and is better fixed by thickening the
-    buffer (audit F-10 residual).
+    R, T (and r/t) are the SPECULAR 0-ORDER (zeroth diffraction order) only -- _cell_average
+    demodulates and integrates the field EXACTLY over each probe plane of the cell (a quadrature
+    of the mesh's own plane sections, exact for the piecewise-polynomial FE field), so every
+    non-zero lateral Fourier order, evanescent or propagating, is projected out exactly. (Until
+    2026-11 this was the mean of an N x N point grid sized against aliasing of the physical
+    Bloch orders only -- audits C3-1 / F-10 -- which aliased the FE field's element-scale content
+    into r at 1e-4 to 4.5e-3; that sampler survives as _cell_average_sampled.) The 0-order
+    amplitudes are then a two-wave fit over 7 planes per buffer, and r = total up / total down
+    (both polarizations): a spurious down-going wave reflected by the PML is divided out.
     They are therefore the TOTAL reflectance/transmittance only for a SUB-WAVELENGTH cell
     (no propagating higher orders); for a diffracting (period > lambda/n) cell the
     diffracted power is missing from R/T and is mis-attributed to A. result.R_flux/T_flux
@@ -1101,14 +1103,23 @@ def solve_fem(geo: OpticalGeometry, lambda_m: float,
             # (cos phi, sin phi) and 2D-demodulate by (kx, ky); at phi=0 this is the tangential-Ex
             # extraction. T carries the p-pol Poynting factor (Sz ~ |E_t|^2 eps/kz).
             r, R, t, T = _ppol_extract(mesh, E_bg + gfu, kz_s, kz_sub, kx, ky, (cphi, sphi, 0.0),
-                                         geo, eps_sup_c, eps_sub_c)
+                                         geo, eps_sup_c, eps_sub_c, fe_order=order)
             A = None if T is None else float(1.0 - R - T)
         else:
             # project the scattered field onto the extraction polarization: tangential Ex
             # (1,0,0) for x-pol, or the (conical) s-pol unit vector Es=(es_x,es_y,0) for 'y'.
             proj = (1.0, 0.0, 0.0) if optical.polarization == "x" else (es_x, es_y, 0.0)
-            # total amplitude = background (analytic R0/T0) + scattered (fitted from gfu)
-            r = complex(R0) + _reflection(mesh, gfu, kz_s, proj, kx, ky, geo)
+            # total amplitude = background (analytic R0/T0) + scattered (fitted from gfu), taken
+            # SELF-NORMALISED: r = total up / total down = (R0 + c_up) / (1 + c_down). The fitted
+            # down-going scattered wave c_down is the spurious reflection of the fixed-stretch PML
+            # (the structure reflects it like the incident wave); dropping it, as r = R0 + c_up did,
+            # biased r by ~ exp(-2 kz d_pml) |r - R0| -- 2.7e-3 at 45 deg with a 1000 nm PML,
+            # measured against an analytic transfer matrix. The p branch above takes the same ratio.
+            c_up, c_dn = _reflection_coeffs(mesh, gfu, kz_s, proj, kx, ky, geo, fe_order=order)
+            d_inc = 1.0 + c_dn                               # total incident 0-order amplitude
+            if abs(d_inc) <= 1e-30:
+                d_inc = 1.0 + 0j
+            r = (complex(R0) + c_up) / d_inc
             R = float(abs(r) ** 2)
             if cross_pol and (getattr(geo, "sym_x", False) or getattr(geo, "sym_y", False)):
                 # a mirror-symmetric cell cannot convert x <-> y at normal incidence, so the 0-order
@@ -1120,12 +1131,13 @@ def solve_fem(geo: OpticalGeometry, lambda_m: float,
             elif cross_pol:
                 # normal incidence only (validated up front), so proj is lab x or lab y exactly
                 _pc = (0.0, 1.0, 0.0) if optical.polarization == "x" else (1.0, 0.0, 0.0)
-                r_cross = _reflection(mesh, gfu, kz_s, _pc, kx, ky, geo)
-            t_scat = _transmission(mesh, gfu, kz_sub, proj, kx, ky, geo)
+                # per unit TOTAL incident co-pol amplitude, like r
+                r_cross = _reflection(mesh, gfu, kz_s, _pc, kx, ky, geo, fe_order=order) / d_inc
+            t_scat = _transmission(mesh, gfu, kz_sub, proj, kx, ky, geo, fe_order=order)
             if t_scat is None:
                 t = T = A = None
             else:
-                t = complex(T0) + t_scat
+                t = (complex(T0) + t_scat) / d_inc       # transmitted over total incident, as p
                 # audit V-24/F-21: the incidence-medium kz is kz_s, derived once above from the
                 # medium dispersion sqrt((n_super k0)^2 - k_par^2). This line used to re-derive it as
                 # n_super k0 cos(theta) -- the vacuum-dispersion form the kz_s comment rejects -- which
@@ -1506,7 +1518,8 @@ def solve_fem_sourced(geo: OpticalGeometry, lambda_m: float,
     if kz_s.imag < 0:
         kz_s = -kz_s
     _refuse_grazing_port(kz_s, k0, "superstrate", n_super, kx, ky)          # audit F-13
-    a_up = _sourced_port_amp(mesh, total, geo, kz_s, proj, kx, ky, "superstrate", +1)
+    a_up = _sourced_port_amp(mesh, total, geo, kz_s, proj, kx, ky, "superstrate", +1,
+                             fe_order=order)
     area_phys = (Px * Py) / S ** 2
     p_up = (abs(a_up) ** 2 * (kz_s.real / k0) / (2.0 * Z0)) * area_phys
     a_down = p_down = None
@@ -1515,7 +1528,8 @@ def solve_fem_sourced(geo: OpticalGeometry, lambda_m: float,
         if kz_b.imag < 0:
             kz_b = -kz_b
         _refuse_grazing_port(kz_b, k0, "substrate", n_sub, kx, ky)          # audit F-13
-        a_down = _sourced_port_amp(mesh, total, geo, kz_b, proj, kx, ky, "substrate", -1)
+        a_down = _sourced_port_amp(mesh, total, geo, kz_b, proj, kx, ky, "substrate", -1,
+                                   fe_order=order)
         if abs(complex(n_sub).imag) > 1e-9:
             # Same lossless-medium restriction as p_up, on the DOWN port. A metal-backed cell
             # (n_sub = sqrt(eps_metal)) is a legitimate, common configuration whose UP-port power is
@@ -1563,20 +1577,19 @@ def _refuse_grazing_port(kz, k0, region, n_med, kx, ky):
                 region, abs(kz), complex(n_med), math.hypot(kx, ky)))
 
 
-def _sourced_port_amp(mesh, total_field, geo: OpticalGeometry, kz, proj, kx, ky, region, sgn):
+def _sourced_port_amp(mesh, total_field, geo: OpticalGeometry, kz, proj, kx, ky, region, sgn, *,
+                      fe_order=None):
     """0-order outgoing amplitude in a super/substrate buffer: 2-wave fit of the (proj-projected,
     demodulated) TOTAL field to sgn*outgoing exp(sgn i kz z) + residual. sgn=+1 up (superstrate),
-    -1 down (substrate). Reuses solve_fem's _cell_average (probe-grid sized for the medium)."""
+    -1 down (substrate). Reuses solve_fem's exact _cell_average (fe_order = the FE degree)."""
     z0, z1 = geo.z_intervals_nm[region]
     pad = max(50.0, 0.1 * (z1 - z0))
     zlo, zhi = z0 + pad, z1 - pad
     if zhi <= zlo:
         zlo, zhi = z0 + 0.2 * (z1 - z0), z0 + 0.8 * (z1 - z0)
     zr = np.linspace(zlo, zhi, 7)
-    # the band is padded symmetrically, so the structure-to-nearest-probe standoff is that pad
-    # whichever port this is (structure BELOW the superstrate band, ABOVE the substrate one).
     Es = _cell_average(mesh, total_field, zr, geo.period_x_nm, geo.period_y_nm, proj, kx, ky,
-                        kz_med=kz, standoff_nm=(zlo - z0 if sgn > 0 else z1 - zhi))   # F-10
+                        kz_med=kz, fe_order=fe_order)
     M = np.column_stack([np.exp(1j * sgn * kz * zr), np.exp(-1j * sgn * kz * zr)])
     coeffs = _lstsq_2wave(M, Es, where="{} radiated".format(region))
     return complex(coeffs[0])
@@ -1659,8 +1672,405 @@ def _probe_grid_sizes(Px, Py, kx, ky, kz_med, standoff_nm=None,
     return nx_g, ny_g
 
 
-def _cell_average(mesh, field, z_probes, Px, Py, proj, kx, ky, kz_med, standoff_nm=None):
-    """Transverse (x,y) cell-average of (proj . field), demodulated by exp(-i(kx x+ky y)),
+def _cell_average(mesh, field, z_probes, Px, Py, proj, kx, ky, kz_med=None, standoff_nm=None, *,
+                  fe_order=None):
+    """EXACT transverse (x, y) cell average of (proj . field) * exp(-i(kx x + ky y)) on each plane
+    z = z_probes[j], i.e. the 0-order lateral Fourier coefficient of the field there.
+
+    Each plane is intersected with the mesh: every element it cuts contributes its plane section (a
+    triangle or a quadrilateral for a tetrahedron), and the section is integrated with a Gauss rule
+    of the triangle whose degree covers the element's polynomial field times the Bloch demodulation
+    factor (see _plane_cell_mean). The result is therefore exact to quadrature order for the
+    piecewise-polynomial FE field -- including its element-scale non-smoothness (the normal
+    component jumps across element faces, the gradient everywhere) -- and orthogonal to every
+    non-zero lateral Fourier order of the cell, evanescent or propagating.
+
+    WHY (replaces the N x N point-sample mean, 2026-11): the plain mean of the field on an N x N
+    cell-centred point grid -- N from _probe_grid_sizes, 6 to 12 in practice -- was sized against
+    aliasing of the PHYSICAL Bloch orders only; the element-scale content of the FE field aliases
+    straight into the 0-order coefficient. Measured: 1e-4 to 4.5e-3 in r on coarse cells, a
+    per-mesh, per-polarisation complex offset, converging NON-monotonically in N (N12 6.9e-4,
+    N24 1.2e-5, N32 3.5e-4, N48 4e-5 on one cell). The point-sample mean is kept as
+    `_cell_average_sampled` (reference / regression use only).
+
+    `proj` is a length-3 weight vector projecting the vector field onto the polarization of interest.
+    `fe_order` is the polynomial degree of the field; None reads it from a GridFunction's space and
+    otherwise assumes a generous `_PLANE_FIELD_ORDER_DEFAULT` (a CoefficientFunction sum such as
+    E_bg + gfu carries no order -- pass it when known, it only sets the quadrature degree).
+    Px, Py, kz_med and standoff_nm are kept for signature compatibility: kz_med and standoff_nm
+    sized the old probe grid and are now unused; Px * Py is the cell area the section must tile
+    (a plane whose section does not cover the cell raises -- a geometry/units contract break, as
+    does a plane that misses the mesh altogether)."""
+    sec = _plane_sections(mesh)
+    p_field = _field_poly_order(field, fe_order)
+    dev0 = sec.max_dev
+    out = []
+    for zv in z_probes:
+        out.append(_plane_cell_mean(sec, mesh, field, float(zv), proj, float(kx), float(ky),
+                                    p_field, float(Px) * float(Py)))
+    if sec.max_dev > _PLANE_NONAFFINE_GEOM_TOL and sec.max_dev > dev0:
+        warnings.warn(
+            "_cell_average: a probe plane cuts strongly curved / non-affine elements whose geometry the "
+            "section quadrature follows only to {:.1e} of the element size (tolerance {:.0e}, at {} "
+            "refinement levels); the 0-order coefficient is then second-order accurate rather than "
+            "exact. Keep the cladding buffer's probe band clear of curved elements (a thicker buffer, "
+            "or no curving / hp refinement reaching into it).".format(
+                sec.max_dev, _PLANE_NONAFFINE_GEOM_TOL, _PLANE_NONAFFINE_MAX_LEVELS),
+            FEMDiagnosticWarning, stacklevel=2)
+    return np.array(out, dtype=complex)
+
+
+# ---- exact plane sections of the FE mesh (the quadrature behind _cell_average) --------------------
+# Degree assumed for a field whose order cannot be read (a CoefficientFunction such as E_bg + gfu):
+# generous on purpose -- it only raises the quadrature degree (cost), never lowers accuracy.
+_PLANE_FIELD_ORDER_DEFAULT = 6
+# Taylor-remainder bound for the Bloch demodulation factor across one section triangle: the rule
+# degree is raised until (|k_par| h)^(m+1) / (m+1)! <= this, so exp(-i k_par . r) is integrated as
+# exactly as the polynomial field it multiplies.
+_PLANE_DEMOD_TAYLOR_TOL = 1e-15
+_PLANE_RULE_MAX_ORDER = 30
+_PLANE_POINTS_PER_BATCH = 200_000          # quadrature points evaluated per batch (memory bound only)
+# Non-affine elements (curved, or the bilinear prisms / hexes / pyramids of an hp refinement) are cut
+# through a piecewise-affine image of their reference element: each is split into reference
+# tetrahedra and red-refined (8 children per level), from _PLANE_NONAFFINE_LEVELS up to
+# _PLANE_NONAFFINE_MAX_LEVELS, until that image follows the element map to _PLANE_NONAFFINE_GEOM_TOL
+# of the element size; the field is still evaluated in the owning element at the interpolated
+# reference coordinates. Exact for affine elements (all of a layered builder's), second order in
+# the sub-tetrahedron size otherwise; a band that still carries a larger deviation WARNS.
+_PLANE_NONAFFINE_LEVELS = 1
+_PLANE_NONAFFINE_MAX_LEVELS = 3
+_PLANE_NONAFFINE_GEOM_TOL = 1e-3
+_TRIG_RULES = {}
+# NGSolve reference-element vertices, in the element's (= netgen's) vertex order
+_REF_VERTICES = {
+    4: ((1, 0, 0), (0, 1, 0), (0, 0, 1), (0, 0, 0)),                                     # TET
+    5: ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1)),                          # PYRAMID
+    6: ((1, 0, 0), (0, 1, 0), (0, 0, 0), (1, 0, 1), (0, 1, 1), (0, 0, 1)),               # PRISM
+    8: ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)),   # HEX
+}
+# faces of each type (local vertex numbers): triangles and quadrilaterals, the latter in cyclic order
+_REF_FACES = {
+    4: ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)),
+    5: ((0, 1, 2, 3), (0, 1, 4), (1, 2, 4), (2, 3, 4), (3, 0, 4)),
+    6: ((0, 1, 2), (3, 4, 5), (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)),
+    8: ((0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)),
+}
+_STD_TET_REF = np.array(_REF_VERTICES[4], dtype=float)
+
+
+def _trig_rule(q):
+    """(points (n, 2), weights (n,)) of NGSolve's Gauss rule of degree q on the unit triangle."""
+    r = _TRIG_RULES.get(q)
+    if r is None:
+        ir = ng.IntegrationRule(ng.TRIG, int(q))
+        r = (np.array([p[:2] for p in ir.points], dtype=float),
+             np.array(list(ir.weights), dtype=float))
+        _TRIG_RULES[q] = r
+    return r
+
+
+def _field_poly_order(field, fe_order=None) -> int:
+    if fe_order is not None:
+        return max(int(fe_order), 1)
+    o = getattr(getattr(field, "space", None), "globalorder", None)
+    if o is not None:
+        return max(int(o), 1)
+    return _PLANE_FIELD_ORDER_DEFAULT
+
+
+def _ref_tets(nv, levels):
+    """Reference sub-tetrahedra (k, 4, 3) of an element type: the element split into tetrahedra --
+    a curved TET is itself; any other type is coned from its centroid over its faces, a
+    quadrilateral face being split into 4 triangles about its centre (no diagonal choice, so two
+    elements sharing that face always split it alike) -- then red-refined `levels` times."""
+    rv = np.array(_REF_VERTICES[nv], dtype=float)
+    if nv == 4:
+        tets = [rv]
+    else:
+        c = rv.mean(axis=0)
+        tets = []
+        for f in _REF_FACES[nv]:
+            fv = rv[list(f)]
+            if len(f) == 3:
+                tets.append(np.array([fv[0], fv[1], fv[2], c]))
+            else:
+                fc = fv.mean(axis=0)
+                for i in range(4):
+                    tets.append(np.array([fv[i], fv[(i + 1) % 4], fc, c]))
+    tets = np.array(tets)
+    for _ in range(int(levels)):
+        v = tets
+        m = {(i, j): 0.5 * (v[:, i] + v[:, j]) for i in range(4) for j in range(i + 1, 4)}
+        kids = [np.stack([v[:, 0], m[0, 1], m[0, 2], m[0, 3]], 1),
+                np.stack([m[0, 1], v[:, 1], m[1, 2], m[1, 3]], 1),
+                np.stack([m[0, 2], m[1, 2], v[:, 2], m[2, 3]], 1),
+                np.stack([m[0, 3], m[1, 3], m[2, 3], v[:, 3]], 1),
+                # the inner octahedron, split about its m02 - m13 diagonal
+                np.stack([m[0, 2], m[1, 3], m[0, 1], m[0, 3]], 1),
+                np.stack([m[0, 2], m[1, 3], m[0, 3], m[2, 3]], 1),
+                np.stack([m[0, 2], m[1, 3], m[2, 3], m[1, 2]], 1),
+                np.stack([m[0, 2], m[1, 3], m[1, 2], m[0, 1]], 1)]
+        tets = np.concatenate(kids)
+    return tets
+
+
+class _PlaneSections:
+    """Straight tetrahedra tiling a 3-D mesh, for exact z-plane sections, each carrying the
+    reference coordinates of its vertices in the element that owns it.
+
+    An affine tetrahedron (every element of a layered builder's mesh) is its own straight
+    tetrahedron, and a point's barycentric coordinates in it ARE NGSolve's reference coordinates, so
+    the field is evaluated through constructed MeshPoints -- no point search -- and the section
+    integral is exact to quadrature order. A NON-affine element (curved, or a bilinear prism / hex /
+    pyramid of an hp refinement) is replaced, lazily and only when a plane comes near it, by the
+    piecewise-affine image of _ref_tets(type, _PLANE_NONAFFINE_LEVELS): the field is still evaluated
+    in that element at the interpolated reference coordinates, so it stays smooth across every
+    quadrature triangle; only the plane's position inside the element carries the (second-order)
+    error of the piecewise-affine geometry. Neighbouring elements split their shared faces alike, so
+    the sections still tile the cell exactly."""
+
+    def __init__(self, mesh):
+        ngm = mesh.ngmesh
+        arr = ngm.Elements3D().NumPy()
+        nodes = np.asarray(arr["nodes"], dtype=np.int64) - 1           # -1 marks an unused slot
+        nn = (nodes >= 0).sum(axis=1)
+        if not np.all(np.isin(nn, tuple(_REF_VERTICES))):
+            raise NotImplementedError(
+                "_cell_average: element(s) with {} vertices have no plane-section rule".format(
+                    sorted(set(int(v) for v in nn[~np.isin(nn, tuple(_REF_VERTICES))]))))
+        self.C = np.asarray(ngm.Coordinates(), dtype=float)
+        if self.C.ndim != 2 or self.C.shape[1] != 3:
+            raise NotImplementedError("_cell_average needs a 3-D mesh")
+        self.mesh = mesh
+        self.ne = int(mesh.ne)
+        self.nodes, self.nn = nodes, nn
+        curved = np.asarray(arr["curved"], dtype=bool)
+        native = (nn == 4) & ~curved
+        self.it = np.nonzero(native)[0]                                  # affine tetrahedra
+        zt = self.C[nodes[self.it, :4], 2]
+        self.zmin, self.zmax = zt.min(axis=1), zt.max(axis=1)
+        self.na = np.nonzero(~native)[0]                                 # the rest, lazily
+        if self.na.size:
+            zs = np.where(nodes[self.na] >= 0, self.C[np.maximum(nodes[self.na], 0), 2], np.nan)
+            lo, hi = np.nanmin(zs, axis=1), np.nanmax(zs, axis=1)
+            pad = 0.5 * (hi - lo)                                        # a curved element may bulge
+            self.na_lo, self.na_hi = lo - pad, hi + pad
+        self._sub = {}                                                   # element -> (phys, ref)
+        self._naV = self._naR = self._naO = self._naZmin = self._naZmax = None
+        self.max_dev = 0.0               # worst geometric deviation (/ element size) of a built element
+        self.level = _PLANE_NONAFFINE_LEVELS
+        self._built = []
+
+    def _ensure(self, elems):
+        """Build (once) the straight sub-tetrahedra of the given non-affine elements and keep all
+        built ones in concatenated arrays, so a plane selects among them without a Python loop.
+
+        ONE refinement level serves every non-affine element of the mesh: two curved neighbours must
+        approximate their shared face identically, or the sections would no longer tile the cell
+        (the area check in _plane_cell_mean catches exactly that). The level starts at
+        _PLANE_NONAFFINE_LEVELS and is raised -- everything built so far is then rebuilt -- until
+        every built element's piecewise-affine image follows its map to _PLANE_NONAFFINE_GEOM_TOL of
+        its size, or _PLANE_NONAFFINE_MAX_LEVELS is reached."""
+        while True:
+            new = [int(e) for e in elems if int(e) not in self._sub]
+            if not new:
+                return
+            parts = [(self._subtets(e, self.level), e) for e in new]
+            worst = max(p[2] for p, _ in parts)
+            if worst > _PLANE_NONAFFINE_GEOM_TOL and self.level < _PLANE_NONAFFINE_MAX_LEVELS:
+                self.level += 1                                          # rebuild all at the new level
+                self._sub = {}
+                self._naV = self._naR = self._naO = self._naZmin = self._naZmax = None
+                self.max_dev = 0.0
+                elems = np.unique(np.concatenate([np.asarray(elems, dtype=np.int64),
+                                                  np.asarray(self._built, dtype=np.int64)]))
+                self._built = []
+                continue
+            self.max_dev = max(self.max_dev, worst)
+            self._built.extend(new)
+            V = [p[0] for p, _ in parts]
+            R = [p[1] for p, _ in parts]
+            O = [np.full(p[0].shape[0], e, dtype=np.int64) for p, e in parts]
+            if self._naV is not None:
+                V.insert(0, self._naV); R.insert(0, self._naR); O.insert(0, self._naO)
+            self._naV, self._naR, self._naO = np.concatenate(V), np.concatenate(R), np.concatenate(O)
+            self._naZmin, self._naZmax = self._naV[:, :, 2].min(axis=1), self._naV[:, :, 2].max(axis=1)
+            return
+
+    def _subtets(self, e, level):
+        """(phys (k, 4, 3), ref (k, 4, 3), dev) of non-affine element e at the given refinement
+        level, recorded in self._sub; dev is the largest distance (/ element size) between the element
+        map and its piecewise-affine image at a sub-edge midpoint."""
+        nv = int(self.nn[e])
+        xyz = ng.CF((ng.x, ng.y, ng.z))
+        tmpl = self.mesh(self.C[self.nodes[e, :1], 0], self.C[self.nodes[e, :1], 1],
+                         self.C[self.nodes[e, :1], 2])
+
+        def phys_of(refpts):
+            mp = np.repeat(tmpl, refpts.shape[0])
+            mp["x"], mp["y"], mp["z"] = refpts[:, 0], refpts[:, 1], refpts[:, 2]
+            mp["nr"] = e
+            mp["VorB"] = 0
+            return np.asarray(xyz(mp), dtype=float).reshape(refpts.shape)
+        # the reference-vertex convention is VERIFIED, not assumed: the element's own vertices
+        vref = np.array(_REF_VERTICES[nv], dtype=float)
+        verts = self.C[self.nodes[e, :nv]]
+        h = max(float(np.ptp(verts, axis=0).max()), 1e-30)
+        if not np.allclose(phys_of(vref), verts, rtol=0.0, atol=1e-9 * h):
+            raise RuntimeError("_cell_average: reference vertices of element {} (type with {} "
+                               "vertices) do not map onto its mesh vertices".format(e, nv))
+        if nv == 4:
+            # a tetrahedron flagged curved (e.g. by an hp refinement of straight geometry) may still be
+            # affine: then it is its own straight tetrahedron and the section stays exact
+            # (edge midpoints, face centroids, an off-centre interior point and the centroid)
+            bary = np.array([np.eye(4)[i] / 2 + np.eye(4)[j] / 2 for i in range(4) for j in range(i + 1, 4)]
+                            + [(np.ones(4) - np.eye(4)[i]) / 3 for i in range(4)]
+                            + [np.array([0.1, 0.2, 0.3, 0.4]), np.full(4, 0.25)])
+            if np.allclose(phys_of(bary @ vref), bary @ verts, rtol=0.0, atol=1e-10 * h):
+                hit = (verts[None, :, :], _STD_TET_REF[None, :, :], 0.0)
+                self._sub[e] = hit
+                return hit
+        ref = _ref_tets(nv, level)
+        phys = phys_of(ref.reshape(-1, 3)).reshape(ref.shape)
+        edges = [(i, j) for i in range(4) for j in range(i + 1, 4)]
+        mid_ref = np.concatenate([0.5 * (ref[:, i] + ref[:, j]) for i, j in edges])
+        mid_lin = np.concatenate([0.5 * (phys[:, i] + phys[:, j]) for i, j in edges])
+        dev = float(np.max(np.linalg.norm(phys_of(mid_ref) - mid_lin, axis=1))) / h
+        hit = (phys, ref, dev)
+        self._sub[e] = hit
+        return hit
+
+    def section(self, zp):
+        """Section triangles of the plane z = zp: xy vertices (n, 3, 2), and for each the owning
+        element, the physical vertices (n, 4, 3) and the reference vertices (n, 4, 3) of the straight
+        tetrahedron it lies in. A vertex ON the plane counts as above it, so a face lying in the plane
+        is counted once (by the tetrahedron below it) and the sections tile the cut exactly."""
+        cand = np.nonzero((self.zmin < zp) & (self.zmax >= zp))[0]
+        V = [self.C[self.nodes[self.it[cand], :4]]]
+        R = [np.broadcast_to(_STD_TET_REF, (cand.size, 4, 3))]
+        own = [self.it[cand]]
+        if self.na.size:
+            self._ensure(self.na[(self.na_lo < zp) & (self.na_hi >= zp)])
+            if self._naV is not None:
+                sel = np.nonzero((self._naZmin < zp) & (self._naZmax >= zp))[0]
+                V.append(self._naV[sel]); R.append(self._naR[sel]); own.append(self._naO[sel])
+        V, R, own = np.concatenate(V), np.concatenate(R), np.concatenate(own)
+        empty = (np.empty((0, 3, 2)), np.empty(0, dtype=np.int64), np.empty((0, 4, 3)), np.empty((0, 4, 3)))
+        if V.shape[0] == 0:
+            return empty
+        above = V[:, :, 2] >= zp
+        na = above.sum(axis=1)
+        tris, idx = [], []
+
+        def cut(Vs, rr, i, j):                                           # edge (i, j) at z = zp
+            Pa, Pb = Vs[rr, i], Vs[rr, j]
+            t = (zp - Pa[:, 2]) / (Pb[:, 2] - Pa[:, 2])
+            return Pa[:, :2] + t[:, None] * (Pb[:, :2] - Pa[:, :2])
+
+        others = np.array([[j for j in range(4) if j != i] for i in range(4)])
+        for lone_above in (True, False):                                 # 1-3 split -> triangle
+            sel = np.nonzero(na == (1 if lone_above else 3))[0]
+            if sel.size == 0:
+                continue
+            Vs = V[sel]
+            rr = np.arange(sel.size)
+            lone = np.argmax(above[sel] if lone_above else ~above[sel], axis=1)
+            oth = others[lone]
+            tris.append(np.stack([cut(Vs, rr, lone, oth[:, k]) for k in range(3)], axis=1))
+            idx.append(sel)
+        sel = np.nonzero(na == 2)[0]                                     # 2-2 split -> quadrilateral
+        if sel.size:
+            Vs = V[sel]
+            rr = np.arange(sel.size)
+            ia = np.argsort(~above[sel], axis=1, kind="stable")          # two above, then two below
+            a0, a1, b0, b1 = ia[:, 0], ia[:, 1], ia[:, 2], ia[:, 3]
+            q0, q1, q2, q3 = (cut(Vs, rr, a0, b0), cut(Vs, rr, a0, b1),
+                              cut(Vs, rr, a1, b1), cut(Vs, rr, a1, b0))   # boundary order
+            tris.append(np.stack([q0, q1, q2], axis=1)); idx.append(sel)
+            tris.append(np.stack([q0, q2, q3], axis=1)); idx.append(sel)
+        if not tris:
+            return empty
+        idx = np.concatenate(idx)
+        return np.concatenate(tris), own[idx], V[idx], R[idx]
+
+
+def _plane_sections(mesh):
+    """The _PlaneSections of `mesh`, memoized on the mesh object (rebuilt if its element count
+    changed, e.g. after a refinement)."""
+    sec = getattr(mesh, "_dynameta_plane_sections", None)
+    if sec is None or sec.ne != int(mesh.ne):
+        sec = _PlaneSections(mesh)
+        try:
+            mesh._dynameta_plane_sections = sec
+        except (AttributeError, TypeError):
+            pass
+    return sec
+
+
+def _plane_cell_mean(sec, mesh, field, zp, proj, kx, ky, p_field, cell_area):
+    """Exact mean of (proj . field) exp(-i(kx x + ky y)) over the plane z = zp of the cell."""
+    tris, own, Vt_all, Rt_all = sec.section(zp)
+    if tris.shape[0] == 0:
+        # A whole z-plane outside the mesh is a geometry/units contract break: fail loudly instead
+        # of feeding a silent 0+0j into the least-squares R/T fit (audit OPT-7/F6).
+        raise RuntimeError(
+            "cell-average got no valid field samples at z={:.3f} nm; the probe plane "
+            "missed the mesh (check the geometry/units and z-interval bounds).".format(zp))
+    v0 = tris[:, 0]
+    e1, e2 = tris[:, 1] - v0, tris[:, 2] - v0
+    det = np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])                # 2 x triangle area
+    # rule degree: the field's polynomial degree plus enough to integrate the demodulation factor
+    kh = math.hypot(kx, ky) * float(np.max(np.hypot(*np.moveaxis(
+        np.concatenate([e1, e2, tris[:, 2] - tris[:, 1]]), -1, 0)))) if (kx or ky) else 0.0
+    m, term = 0, kh
+    while term > _PLANE_DEMOD_TAYLOR_TOL and m < _PLANE_RULE_MAX_ORDER:
+        m += 1
+        term *= kh / (m + 1)
+    q = min(p_field + m + 1, _PLANE_RULE_MAX_ORDER)
+    rp, rw = _trig_rule(q)
+    nq = rp.shape[0]
+    area = float(np.sum(det) * np.sum(rw))
+    if not abs(area - cell_area) <= 1e-6 * cell_area:
+        raise RuntimeError(
+            "cell-average: the mesh section at z={:.3f} nm covers {:.6g} nm^2, not the cell's "
+            "{:.6g} nm^2 -- the plane does not cut a full cell layer (check the geometry/units, the "
+            "z-interval bounds and the period passed).".format(zp, area, cell_area))
+    p0, p1, p2 = (complex(c) for c in proj)
+    tmpl = mesh(v0[:1, 0], v0[:1, 1], np.full(1, zp))                    # a template MeshPoint
+    total = 0j
+    step = max(1, _PLANE_POINTS_PER_BATCH // nq)                         # bounds the memory per batch
+    for b0 in range(0, tris.shape[0], step):
+        sl = slice(b0, b0 + step)
+        X = (v0[sl, None, :] + rp[None, :, 0, None] * e1[sl, None, :]
+             + rp[None, :, 1, None] * e2[sl, None, :])                   # (nb, nq, 2)
+        W = (det[sl, None] * rw[None, :]).ravel()
+        # barycentric coordinates in the straight tetrahedron, then the reference coordinates in the
+        # owning element (for an affine tetrahedron these ARE the first three barycentrics: NGSolve's
+        # reference TET has vertices (1,0,0), (0,1,0), (0,0,1), (0,0,0) <-> element vertices 0..3)
+        Vt, Rt = Vt_all[sl], Rt_all[sl]
+        Am = np.stack([Vt[:, 0] - Vt[:, 3], Vt[:, 1] - Vt[:, 3], Vt[:, 2] - Vt[:, 3]], axis=2)
+        rel = np.concatenate([X, np.full(X.shape[:2] + (1,), zp)], axis=2) - Vt[:, None, 3, :]
+        lam = np.einsum("bij,bqj->bqi", np.linalg.inv(Am), rel)          # (nb, nq, 3)
+        Bm = np.stack([Rt[:, 0] - Rt[:, 3], Rt[:, 1] - Rt[:, 3], Rt[:, 2] - Rt[:, 3]], axis=2)
+        xi = (np.einsum("bij,bqj->bqi", Bm, lam) + Rt[:, None, 3, :]).reshape(-1, 3)
+        x, y = X[..., 0].ravel(), X[..., 1].ravel()
+        mp = np.repeat(tmpl, x.size)
+        mp["x"], mp["y"], mp["z"] = xi[:, 0], xi[:, 1], xi[:, 2]
+        mp["nr"] = np.repeat(own[sl], nq)
+        mp["VorB"] = 0
+        E = np.asarray(field(mp))
+        if E.ndim != 2 or E.shape[1] < 3:
+            raise ValueError("plane field evaluation returned shape {}".format(E.shape))
+        v = p0 * E[:, 0] + p1 * E[:, 1] + p2 * E[:, 2]
+        if kx or ky:
+            v = v * np.exp(-1j * (kx * x + ky * y))
+        total += complex(np.sum(W * v))
+    return total / area
+
+
+def _cell_average_sampled(mesh, field, z_probes, Px, Py, proj, kx, ky, kz_med, standoff_nm=None):
+    """The PRE-2026-11 point-sample cell average (reference / regression use only; no library path
+    calls it). Transverse (x,y) cell-average of (proj . field), demodulated by exp(-i(kx x+ky y)),
     at each z. `proj` is a length-3 weight vector projecting the vector field onto the
     polarization of interest (the s-pol unit vector, or (1,0,0) for tangential Ex). The
     demod removes the transverse Bloch phase; on the N x N cell-centred grid the average
@@ -1674,7 +2084,12 @@ def _cell_average(mesh, field, z_probes, Px, Py, proj, kx, ky, kz_med, standoff_
     future caller that forgot the argument.
     standoff_nm (audit F-10) is the gap from the structure to the NEAREST probe plane; passing it
     upgrades that sizing from "evanescent" to "decayed by e^-3 at the probe" (see
-    _probe_grid_sizes -- near cutoff the two are not remotely the same guarantee)."""
+    _probe_grid_sizes -- near cutoff the two are not remotely the same guarantee).
+
+    SUPERSEDED (2026-11) by the exact plane-section quadrature of `_cell_average`: the sizing above
+    accounts for the PHYSICAL Bloch orders only, and the element-scale content of the FE field
+    aliases into the N-point mean (1e-4 to 4.5e-3 in r measured on coarse cells; see _cell_average).
+    Pass N >= 48 (by monkeypatching _probe_grid_sizes) for a dense-sampling reference."""
     # cell-centred probe grid: offset off the x=0 / y=0 periodic-boundary lines (where
     # quasi-periodic point evaluation can fail) by half a step (audit OPT-7).
     nx_g, ny_g = _probe_grid_sizes(Px, Py, kx, ky, kz_med, standoff_nm=standoff_nm)
@@ -1792,9 +2207,10 @@ def _fit_warn_text(bad) -> str:
                     ", ".join("{}={:.2e}".format(w, v) for w, v in bad)))
 
 
-def _reflection(mesh, gfu, kz_s, proj, kx, ky, geo: OpticalGeometry) -> complex:
-    """0-order reflection: least-squares fit of the cell-averaged (proj-projected,
-    demodulated) scattered field over z-planes in the superstrate buffer."""
+def _reflection_coeffs(mesh, gfu, kz_s, proj, kx, ky, geo: OpticalGeometry, *, fe_order=None):
+    """(c_up, c_down): the up- and down-going 0-order amplitudes of the (proj-projected,
+    demodulated) field `gfu` in the superstrate buffer, z = 0 phase reference -- a least-squares
+    two-wave fit of its exact cell averages (_cell_average) on 7 planes of the buffer."""
     Px, Py = geo.period_x_nm, geo.period_y_nm
     z_struct_top = geo.z_intervals_nm["superstrate"][0]
     z_air_top = geo.z_intervals_nm["superstrate"][1]
@@ -1804,19 +2220,37 @@ def _reflection(mesh, gfu, kz_s, proj, kx, ky, geo: OpticalGeometry) -> complex:
         z_lo = z_struct_top + 0.2 * (z_air_top - z_struct_top)
         z_hi = z_struct_top + 0.8 * (z_air_top - z_struct_top)
     z_probes = np.linspace(z_lo, z_hi, 7)
-    Es = _cell_average(mesh, gfu, z_probes, Px, Py, proj, kx, ky, kz_med=kz_s,
-                        standoff_nm=(z_lo - z_struct_top))                       # C3-1 / F-10
+    Es = _cell_average(mesh, gfu, z_probes, Px, Py, proj, kx, ky, kz_med=kz_s, fe_order=fe_order)
     # upward (reflected) exp(+i kz_s z) + residual downward exp(-i kz_s z)
     M = np.column_stack([np.exp(+1j * kz_s * z_probes), np.exp(-1j * kz_s * z_probes)])
     coeffs = _lstsq_2wave(M, Es, where="reflection")
-    return complex(coeffs[0])
+    return complex(coeffs[0]), complex(coeffs[1])
 
 
-def _transmission(mesh, gfu, kz_sub, proj, kx, ky, geo: OpticalGeometry):
-    """0-order SCATTERED transmission amplitude: fit the cell-averaged scattered field
-    in the substrate buffer to a downward wave exp(-i kz_sub z). The background
-    transmission T0 is added analytically by the caller. Returns None if there is no
-    usable substrate buffer."""
+def _reflection(mesh, gfu, kz_s, proj, kx, ky, geo: OpticalGeometry, R0=None, *,
+                fe_order=None) -> complex:
+    """0-order reflection from the SCATTERED field `gfu` in the superstrate buffer.
+
+    R0=None (the legacy contract): the up-going scattered coefficient c_up alone; the caller adds
+    the analytic background R0. NOTE that this value is biased by any spurious DOWN-going wave in
+    the buffer -- mainly the reflection of the fixed-stretch PML -- because the structure reflects
+    that wave too: measured |dr_s| 1.6e-4 / 7.5e-4 / 1.35e-3 / 2.68e-3 at 0 / 30 / 37 / 45 deg with a
+    1000 nm PML on a flat stack vs an analytic transfer matrix.
+
+    R0 given: the SELF-NORMALISED total reflection r = (R0 + c_up) / (1 + c_down) -- the total up-going
+    amplitude over the total down-going (incident) one, which divides that spurious wave out
+    exactly for the 0-order (a laterally uniform PML reflects each order into itself). This is what
+    solve_fem reports (the p path, _ppol_extract, always took the same up/down ratio)."""
+    c_up, c_dn = _reflection_coeffs(mesh, gfu, kz_s, proj, kx, ky, geo, fe_order=fe_order)
+    if R0 is None:
+        return c_up
+    d_inc = 1.0 + c_dn
+    return (complex(R0) + c_up) / d_inc if abs(d_inc) > 1e-30 else complex(R0) + c_up
+
+
+def _transmission_coeffs(mesh, gfu, kz_sub, proj, kx, ky, geo: OpticalGeometry, *, fe_order=None):
+    """(c_down, c_up) of the (proj-projected, demodulated) field `gfu` in the substrate buffer (two-
+    wave fit of its exact cell averages on 7 planes), or None if there is no usable buffer."""
     if "substrate" not in geo.z_intervals_nm:
         return None
     Px, Py = geo.period_x_nm, geo.period_y_nm
@@ -1826,21 +2260,31 @@ def _transmission(mesh, gfu, kz_sub, proj, kx, ky, geo: OpticalGeometry):
     if z_hi <= z_lo:
         return None
     z_probes = np.linspace(z_lo, z_hi, 7)
-    # the structure sits ABOVE the substrate buffer, so the nearest-probe standoff is the top pad
-    Es = _cell_average(mesh, gfu, z_probes, Px, Py, proj, kx, ky, kz_med=kz_sub,
-                        standoff_nm=(z_sub_hi - z_hi))                            # C3-1 / F-10
+    Es = _cell_average(mesh, gfu, z_probes, Px, Py, proj, kx, ky, kz_med=kz_sub, fe_order=fe_order)
     # downward (transmitted) exp(-i kz_sub z) + any upward residual exp(+i kz_sub z)
     M = np.column_stack([np.exp(-1j * kz_sub * z_probes), np.exp(+1j * kz_sub * z_probes)])
     coeffs = _lstsq_2wave(M, Es, where="transmission")
-    return complex(coeffs[0])
+    return complex(coeffs[0]), complex(coeffs[1])
 
 
-def _ppol_extract(mesh, E_tot, kz_s, kz_sub, kx, ky, proj_t, geo: OpticalGeometry, eps_sup, eps_sub):
+def _transmission(mesh, gfu, kz_sub, proj, kx, ky, geo: OpticalGeometry, *, fe_order=None):
+    """0-order SCATTERED transmission amplitude: the down-going coefficient of the cell-averaged
+    scattered field in the substrate buffer. The background transmission T0 is added by the caller
+    (solve_fem then divides by the total incident amplitude 1 + c_down of the superstrate fit, see
+    _reflection). Returns None if there is no usable substrate buffer."""
+    c = _transmission_coeffs(mesh, gfu, kz_sub, proj, kx, ky, geo, fe_order=fe_order)
+    return None if c is None else c[0]
+
+
+def _ppol_extract(mesh, E_tot, kz_s, kz_sub, kx, ky, proj_t, geo: OpticalGeometry, eps_sup, eps_sub,
+                  *, fe_order=None):
     """p-pol R/T from the reconstructed TOTAL field (E_bg + scattered), projecting onto the in-plane
     p-pol direction proj_t = (cos phi, sin phi, 0) and 2D-demodulating by exp(-i(kx x + ky y)).
     R = |E_up/E_down|^2 in the superstrate (the eps/kz Poynting factors cancel in the same medium);
     T = |E_down_sub/E_down_super|^2 * Re((eps_sub/eps_sup)(kz_s/kz_sub)) -- the p-pol z-flux Sz ~
-    |E_t|^2 eps/kz. proj_t=(1,0,0), ky=0 recovers the phi=0 tangential-Ex extraction. Returns (r,R,t,T)."""
+    |E_t|^2 eps/kz. proj_t=(1,0,0), ky=0 recovers the phi=0 tangential-Ex extraction. Returns (r,R,t,T).
+    fe_order: the polynomial degree of the FE part of E_tot (sets the quadrature degree of the exact
+    cell average; None = a generous default, since a CoefficientFunction sum carries no order)."""
     Px, Py = geo.period_x_nm, geo.period_y_nm
     z0, z1 = geo.z_intervals_nm["superstrate"]
     zlo, zhi = z0 + 50.0, z1 - 50.0
@@ -1848,7 +2292,7 @@ def _ppol_extract(mesh, E_tot, kz_s, kz_sub, kx, ky, proj_t, geo: OpticalGeometr
         zlo, zhi = z0 + 0.2 * (z1 - z0), z0 + 0.8 * (z1 - z0)
     zr = np.linspace(zlo, zhi, 7)
     Exr = _cell_average(mesh, E_tot, zr, Px, Py, proj_t, kx, ky, kz_med=kz_s,
-                         standoff_nm=(zlo - z0))            # in-plane p-pol (C3-1 / F-10)
+                         fe_order=fe_order)                 # in-plane p-pol, exact cell average
     Mr = np.column_stack([np.exp(-1j * kz_s * zr), np.exp(+1j * kz_s * zr)])
     cr = _lstsq_2wave(Mr, Exr, where="p-pol reflection")
     a_d, a_u = complex(cr[0]), complex(cr[1])                     # incident-dir, reflected-dir E_t
@@ -1862,7 +2306,7 @@ def _ppol_extract(mesh, E_tot, kz_s, kz_sub, kx, ky, proj_t, geo: OpticalGeometr
         return r, R, None, None
     zt = np.linspace(zs_lo + pad, zs_hi - pad, 7)
     Ext = _cell_average(mesh, E_tot, zt, Px, Py, proj_t, kx, ky, kz_med=kz_sub,
-                         standoff_nm=pad)                                        # C3-1 / F-10
+                         fe_order=fe_order)                                      # exact cell average
     Mt = np.column_stack([np.exp(-1j * kz_sub * zt), np.exp(+1j * kz_sub * zt)])
     ct = _lstsq_2wave(Mt, Ext, where="p-pol transmission")
     t = complex(ct[0]) / a_d if abs(a_d) > 1e-30 else 0j          # transmitted Ex / incident Ex
