@@ -54,35 +54,24 @@ def _quiet():
     return V.quiet()
 
 
-# The frozen-carrier POISSON presolve of build_2d (2026-11-08, PR #36 CI). Its seed is locally neutral, so the
-# presolve is a Laplace solve between the two contacts: psi is linear in x, and on the symmetric 2-D devices
-# (+-N, the junction or the slant centre at the middle) a whole column of nodes solves to psi = 0 (+- 9e-17 V
-# of round-off; the slanted diode: the 25 nodes at x = 0.6 um). DEVSIM's relative test |dpsi| / (|psi| + 1e-10)
-# is then an ABSOLUTE test |dpsi| < relative_error * 1e-10 there -- 1e-18 V at the old relative_error = 1e-8,
-# 1/100 ulp of the 0.18 V contact potential and BELOW the round-off of the converged update at those nodes
-# (MEASURED 1.3-3.5e-8 relative = 1.3-3.5e-18 V). The old presolve exited only when the last bits fell under
-# it: 7 / 8 iterations with WSL's OpenBLAS Haswell kernel / on Windows, "Convergence failure!" after 100 with
-# the Sandybridge / Nehalem kernels (OPENBLAS_CORETYPE) and on the CI runner; the lateral Zener's took 94 of
-# its 100 there. PRESOLVE_REL puts the relative test above that floor with the house 1024-ulp margin
-# (dc_solve.ABS_TOL_ULPS): 1024 u max|psi| / 1e-10 = 2.1e-4 for the 0.18 V slant; 1e-3 covers |psi| <= 0.88 V.
-# It is still only the exit test of a quadratically converging Laplace solve (MEASURED: max |dpsi| 2.5e-2 ->
-# 7e-16 V in the step that passes it), and only the coupled Newton's starting point; that Newton keeps its
-# own criteria. The absolute test stays 1e10: DEVSIM applies ONE absolute_error to every live device, and a
-# live drift-diffusion device's is a density update (an absolute 1e-12 V presolve failed exactly that way in
-# a two-device scenario). The 1-D build_zener presolve keeps relative 1e-8: its psi = 0 node exits at
-# 5.7e-11 (MEASURED, Sandybridge; 175x margin), and its gates are pinned on its exact states.
-PRESOLVE_ABS, PRESOLVE_REL = 1e10, 1e-3
+# The equilibrium start of build_2d (2026-11-29, docs/audit/2026-11-29-nightly-equilibrium-start.md): the library's
+# quasi-equilibrium start (dc_solve.solve_equilibrium_start: both carriers closed on one quasi-Fermi level, solved,
+# re-opened). It replaced a frozen-carrier POISSON presolve (2026-11-08): with the carriers held at the locally
+# neutral seed that presolve was a Laplace solve, its psi linear between the contacts and the junction's built-in
+# step smeared over the device, and the coupled Newton from it wandered at relative updates ~1e3 before landing --
+# MEASURED on sc_corner's Fermi-Dirac device at h = 0.5 nm: 186 steps on Windows, > 400 on the CI runner ("DC
+# solve did not converge", nightly 2026-11-24 / 11-29); from the quasi-equilibrium start the same device takes 19
+# closed steps and 1 full one. The closed solve's exit test (dc_solve.START_REL_TOL = 1e-3) is kept above the
+# round-off floor of a node where psi = 0 by symmetry (the slanted diode's x = 0.6 um column, the lateral Zener's
+# junction), exactly as the presolve's PRESOLVE_REL was; its absolute test is solve_dc's default, sized on every
+# live device. The 1-D build_zener keeps its frozen-carrier presolve at relative 1e-8: its gates are pinned on
+# its exact states.
 
 
-def _poisson_presolve(dev):
-    """Frozen-carrier Poisson solve of `dev` (its continuity equations dropped, then re-applied)."""
-    ds = _ds()
-    from dynameta.carriers import eq_registry as _R
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    ds.solve(type="dc", absolute_error=PRESOLVE_ABS, relative_error=PRESOLVE_REL, maximum_iterations=100)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+def _equilibrium_start(dev):
+    """The quasi-equilibrium start of `dev`'s region 'b' (module comment above)."""
+    from dynameta.carriers import dc_solve as _DC
+    _DC.solve_equilibrium_start(dev, "b")
 
 
 # =====================================================================================================
@@ -562,7 +551,7 @@ def build_2d(dev, xlines, ylines, doping, *, n_i, tau, mu=(0.135, 0.048), circui
             ds.set_node_values(device=dev, region="b", name=v,
                                values=ds.get_node_model_values(device=dev, region="b", name=m))
         if presolve:
-            _poisson_presolve(dev)
+            _equilibrium_start(dev)
     return dev
 
 
@@ -830,13 +819,14 @@ def sc_corner(opts):
                        local=SILICON_HURKX if kind == "local" else None)
         its = []
         if kind == "nonlocal" and opts.get("fd"):
-            # FD: the equilibrium from the seed WITHOUT the term first (the bare FD device needs ~290 Newton
-            # steps from the seed at h = 0.5 nm, and with the term installed it does not converge in 400;
-            # MEASURED 2026-11-08), then the term (1 more step). Boltzmann: as recorded (term first, 45 steps).
-            its.append(solve(it=400))
+            # FD: the equilibrium WITHOUT the term first, then the term. (From the old frozen-carrier presolve this
+            # ordering was needed: the bare FD device took ~290 / 186 Newton steps and with the term installed did
+            # not converge in 400, MEASURED 2026-11-08 / 11-24. From build_2d's quasi-equilibrium start the bare
+            # device takes 1 step, MEASURED 2026-11-29; the order is kept so the recorded rows stay comparable.)
+            its.append(solve())
         term = (NL.setup_btbt_nonlocal(dev, "b", NL.NonlocalBTBT(SILICON_HURKX, Eg_tun_eV=1.12))
                 if kind == "nonlocal" else None)
-        its.append(solve(it=400))
+        its.append(solve())
         xy = _xy(dev)
         tri = np.asarray(ds.get_element_node_list(device=dev, region="b"), np.int64)
         gops = B2.gradient_ops_2d(B2.build_mesh2d(xy, tri))

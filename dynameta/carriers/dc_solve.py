@@ -190,12 +190,19 @@ def solve_dc(device: str, *, method: str = "newton",
     (relative 2.6e-8 on the default mesh, 1.3e-7 to 3.6e-7 on the legacy one, at absolute updates of 3e-18 to
     5e-17 V); abs_tol=1e-14 converges at 0 V and 0.5 V on both meshes. Set a tight target with
     abs_tol IN VOLTS (e.g. 1e-14, stricter than rel_tol=1e-7 on a 0.5 V swing) and keep rel_tol at its
-    default; nothing maps one to the other automatically."""
+    default; nothing maps one to the other automatically.
+
+    THE 2 GiB UMFPACK CAP (2026-11-29). With devsim's bundled UMFPACK 5.1 as the direct solver, a solve whose
+    largest LU factorization used >= UMFPACK_MEMORY_WARN_FRACTION (0.5) of that build's hard 2 GiB work-area
+    cap raises an AdvisoryWarning (once per device per band 0.5 / 0.75 / 0.9; the result is unaffected), and a
+    factorization past the cap fails naming it (devsim_env.umfpack_memory_guard)."""
+    _memory_window_reset()
     if method == "newton":
         if abs_tol is None:
             abs_tol = default_abs_tol()
         _newton(device, abs_tol, rel_tol, max_iter)
         warn_if_solution_exceeds_fd_ceiling(device)             # audit C10-d (converged state)
+        _memory_advisory(device)
         return
     if method == "gummel":
         warnings.warn(
@@ -212,6 +219,7 @@ def solve_dc(device: str, *, method: str = "newton",
         if not (set(CARRIER_EQS) & R.equation_names(device)):
             _newton(device, abs_tol, rel_tol, max_iter)
             warn_if_solution_exceeds_fd_ceiling(device)         # audit C10-d (converged state)
+            _memory_advisory(device)
             return
         # audit C-15 (2026-11-02): REFUSE a bipolar device instead of silently running a non-Gummel
         # splitting on it. CARRIER_EQS holds electrons only, so on a device that also carries
@@ -255,8 +263,168 @@ def solve_dc(device: str, *, method: str = "newton",
         # ONE check per solve_dc call, not one per outer iteration: _gummel raises unless the outer
         # loop actually converged, so this line is reached only with a converged state in hand.
         warn_if_solution_exceeds_fd_ceiling(device)             # audit C10-d
+        _memory_advisory(device)
         return
     raise ValueError("unknown dc solve method: {!r}".format(method))
+
+
+_MEMORY_WARNED: set = set()
+
+
+def _memory_window_reset() -> None:
+    from dynameta.carriers.devsim_env import umfpack_memory_guard
+    umfpack_memory_guard()["window_peak"] = 0.0
+
+
+def _memory_advisory(device: str) -> None:
+    """solve_dc's UMFPACK-cap advisory (docstring there; the record is devsim_env.umfpack_memory_guard's)."""
+    from dynameta.carriers.devsim_env import umfpack_memory_band, umfpack_memory_guard
+    from dynameta.warning_types import AdvisoryWarning
+    rec = umfpack_memory_guard()
+    band = umfpack_memory_band(rec["window_peak"])
+    if band is None or (device, band) in _MEMORY_WARNED:
+        return
+    _MEMORY_WARNED.add((device, band))
+    warnings.warn(
+        "solve_dc({!r}): the largest LU factorization of this solve used {:.2f} of the hard 2 GiB work-area cap "
+        "of devsim's bundled UMFPACK 5.1 (its 32-bit-index build; the cap does not grow with the machine's RAM). "
+        "This result is unaffected, but the fill follows the Newton iterate's values, so another solve on this "
+        "mesh (a further bias, a worse start) can pass the cap and fail with 'umfpack numeric failed: "
+        "UMFPACK_ERROR_out_of_memory'. Start closer to the solution (solve_equilibrium_start, smaller steps) or "
+        "reduce the unknowns.".format(device, rec["window_peak"]), AdvisoryWarning, stacklevel=3)
+
+
+# ---- the quasi-equilibrium start (2026-11-29; docs/audit/2026-11-29-nightly-equilibrium-start.md) -------------
+# The closed solve is a STARTING POINT, so it exits on a relative test kept above the round-off floor of a
+# potential that is 0 at a node by symmetry (ZERO_UNKNOWN_NOTE): |dpsi| / (|psi| + 1e-10) is there the absolute
+# test |dpsi| < rel_tol x 1e-10 V, and 1024 unit round-offs of a 0.88 V swing (the house ABS_TOL_ULPS margin)
+# need rel_tol >= 1e-3. MEASURED on the 30-deg slant of tests/test_devsim_btbt_resolution_2d.py (|psi| = 9.5e-16 V
+# at its centre node): at rel_tol 1e-8 the closed solve's carriers met 1e-14 after ~20 steps and its potential
+# then sat at 1.3e-7 - 2.4e-7 for ~40 more until one update fell under the test by chance (62 steps at 0.25 nm).
+# The full Newton after it keeps the caller's own criteria; from this start its last steps are quadratic.
+START_REL_TOL = 1e-3
+
+
+def solve_equilibrium_start(device: str, regions, *, abs_tol: "float | None" = None,
+                            rel_tol: float = START_REL_TOL, max_iter: int = 100) -> dict:
+    """A zero-bias starting point for the full drift-diffusion Newton: on every region in `regions` (a name
+    or a sequence) close BOTH carriers on one quasi-Fermi level (physics_bipolar_dd.
+    setup_quasi_equilibrium_carrier), solve that nonlinear Poisson problem (solve_dc), and re-open both
+    carriers -- the device then holds its own continuity equations again, at a state that IS the
+    equilibrium to rel_tol. Returns {"<region>:<carrier>": reference contact}. Then solve the full model
+    with your own criteria (its first update is already small), or set a bias and solve.
+
+    WHY. The starting point decides whether a coupled Newton converges quickly or wanders. The built-in
+    seed (physics_bipolar_dd.setup_equilibrium_seed_models + equilibrium_seed_psi_expr, what the library
+    builders solve from) is locally neutral: good away from junctions, but its carriers do not follow the
+    potential. A Poisson pre-solve with the carriers FROZEN at that seed is worse: zero net charge makes it a
+    Laplace problem whose answer smears every built-in step across the device, and the coupled Newton from
+    it wanders before it lands (MEASURED 2026-11-24, 2-D corner diode, Fermi-Dirac: 178 of 186 steps at
+    relative updates ~1e3 on this box, > 400 on a CI runner). With the closure the carriers follow psi through
+    their quasi-Fermi level, which at zero bias is the SAME level everywhere -- that is equilibrium, so
+    the closed problem's solution is the full model's (corner: 19 closed steps, then 1 full step; the
+    0.25 nm 30-deg slant: peak LU memory 0.24 of devsim's UMFPACK cap instead of up to 0.92).
+
+    CONTACTS. Each carrier is referred to the ohmic contact of the region (setup_contact_ohmic_bipolar, a
+    `<contact>_bias` parameter) where its density is largest (its majority side; ties by name);
+    allow_imref_split=True states the one-level intent. Every such contact of a region must sit at the
+    same bias (equilibrium), else ValueError. A circuit-driven contact cannot be the reference (no bias
+    parameter) and is skipped; if a carrier has no other ohmic contact, ValueError. The contact nodes must
+    hold their pinned values, which the built-in seed does by construction (the C-10 seed frame), and DEVSIM
+    must list them (get_element_node_list(contact=...)); a contact it lists no elements for is refused
+    (ValueError: MEASURED on a 2-D tensor mesh whose contact column lost its edges) -- start such a device
+    from the seed instead.
+
+    rel_tol defaults to START_REL_TOL = 1e-3 (module comment: the closed solve is a start, its test is kept
+    above the zero-node round-off floor); abs_tol None resolves as in solve_dc. The closures are removed on
+    every exit, failure included (solve_dc re-raises its diagnosis)."""
+    from dynameta.carriers import physics_bipolar_dd as BP
+    from dynameta.carriers.physics_density_gradient import _contact_nodes
+    regions = [regions] if isinstance(regions, str) else list(regions)
+    if not regions:
+        raise ValueError("solve_equilibrium_start: no region given")
+    circuit = R.circuit_driven_contacts(device)
+    params = set(ds.get_parameter_list(device=device))
+    chosen = {}
+    for r in regions:
+        if BP.quasi_equilibrium_carriers(device, r):
+            raise ValueError("solve_equilibrium_start: region {!r} already has a quasi-equilibrium closure "
+                             "({})".format(r, ", ".join(BP.quasi_equilibrium_carriers(device, r))))
+        biases = {}
+        for carrier, sp in BP._QE.items():
+            cands = [c for c in BP._ohmic_pins(device, r, sp["eq"])
+                     if c not in circuit and "{}_bias".format(c) in params]
+            if not cands:
+                raise ValueError("solve_equilibrium_start: region {!r} has no ohmic contact with a bias parameter "
+                                 "pinning {} (circuit-driven contacts cannot be the reference)".format(r, sp["var"]))
+            vals = np.asarray(ds.get_node_model_values(device=device, region=r, name=sp["var"]), dtype=np.float64)
+            nodes = {c: _contact_nodes(device, r, c) for c in cands}
+            empty = sorted(c for c in cands if nodes[c].size == 0)
+            if empty:
+                raise ValueError("solve_equilibrium_start: DEVSIM lists no contact elements for contact(s) {} on region "
+                                 "{!r} (get_element_node_list), so the quasi-Fermi reference cannot be read there; use "
+                                 "the seed start (solve the full model from the built-in seed) on this mesh".format(
+                                     ", ".join(repr(c) for c in empty), r))
+            dens = {c: float(np.mean(vals[nodes[c]])) for c in cands}
+            chosen[(r, carrier)] = max(sorted(cands), key=lambda c: dens[c])
+            for c in cands:
+                biases[c] = float(ds.get_parameter(device=device, name="{}_bias".format(c)))
+        if len(set(biases.values())) > 1:
+            raise ValueError("solve_equilibrium_start: region {!r} is not at equilibrium -- its ohmic contacts sit "
+                             "at different biases ({}); this is a ZERO-BIAS start (set the biases equal, solve, "
+                             "then ramp)".format(r, ", ".join("{}_bias={:g}".format(c, v)
+                                                              for c, v in sorted(biases.items()))))
+    closed = []
+    try:
+        for (r, carrier), c in chosen.items():
+            BP.setup_quasi_equilibrium_carrier(device, r, carrier, contact=c, allow_imref_split=True)
+            closed.append((r, carrier))
+        # (devsim's get_circuit_node_list ASSERTs fatally when no circuit exists, MEASURED: eq_registry's
+        # record of circuit-driven contacts on every live device is the test)
+        if any(R.circuit_driven_contacts(d) for d in ds.get_device_list()):
+            _solve_devices_only(device, abs_tol, rel_tol, max_iter)
+        else:
+            solve_dc(device, method="newton", abs_tol=abs_tol, rel_tol=rel_tol, max_iter=max_iter)
+    finally:
+        for r, carrier in reversed(closed):
+            BP.delete_quasi_equilibrium_carrier(device, r, carrier)
+    return {"{}:{}".format(r, carrier): c for (r, carrier), c in chosen.items()}
+
+
+# DEVSIM tests the circuit with the devices' one relative_error, and at an equilibrium bias a circuit source current is
+# a ~0 unknown (ZERO_UNKNOWN_NOTE): MEASURED on the child's lateral Zener with 'hi' circuit-driven, closed, 2026-11-29:
+# |dI| 3e-11 A of round-off, the circuit's relative test random-walking over 0.05-0.19 for all 100 iterations while
+# every device test sat at 1e-14. The start does not need the circuit current (the full solve after it computes
+# it), so with a live circuit the closed solve's criterion is the DEVICES' own: DEVSIM's absolute test as usual and
+# every device's relative error below rel_tol; DEVSIM's relative test is lifted out of the way
+# (_NO_RELATIVE_TEST) and the device criterion is checked after every call (validation/devsim_noise.
+# solve_zero_current does the same for a full solve at zero current, at a fixed circuit level).
+_NO_RELATIVE_TEST = 1e300
+
+
+def _solve_devices_only(device, abs_tol, rel_tol, max_iter):
+    from dynameta.carriers.physics_traps import kinetic_dc_form
+    if abs_tol is None:
+        abs_tol = default_abs_tol()
+    WP.ensure_dc_well_posed()
+    _memory_window_reset()
+    used, dev_rel = 0, float("inf")
+    while used < max_iter:
+        with kinetic_dc_form():
+            info = XP.solve(type="dc", solver_type="direct", absolute_error=abs_tol,
+                            relative_error=_NO_RELATIVE_TEST, maximum_iterations=max_iter - used, info=True)
+        its = info.get("iterations") or ()
+        used += len(its)
+        if not info.get("converged", False) or not its:
+            break
+        dev_rel = max(d["relative_error"] for d in its[-1]["devices"])
+        if dev_rel < rel_tol:
+            warn_if_solution_exceeds_fd_ceiling(device)
+            _memory_advisory(device)
+            return
+    raise ds.error("Convergence failure! (solve_equilibrium_start with a live circuit: {} Newton iterations, "
+                   "absolute_error={:.4g}; the devices' relative error {:.3g} did not fall below {:g})".format(
+                       used, abs_tol, dev_rel, rel_tol))
 
 
 # A failed Newton is a STALL (worth the conditioning diagnosis) when it used every iteration and CAME

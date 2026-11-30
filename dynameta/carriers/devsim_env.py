@@ -71,7 +71,8 @@ import re
 import sys
 
 __all__ = ["configure_math_libs", "import_devsim", "math_libs_decision", "MODE_ENV",
-           "UMFPACK_2BY2_ENV", "umfpack_2by2_guard"]
+           "UMFPACK_2BY2_ENV", "umfpack_2by2_guard", "umfpack_memory_guard", "umfpack_memory_band",
+           "UMFPACK_MEMORY_CAP_UNITS", "UMFPACK_MEMORY_WARN_FRACTION"]
 
 MODE_ENV = "DYNAMETA_DEVSIM_BLAS"           # 'auto' (default) | 'pin' | 'off'
 UMFPACK_2BY2_ENV = "DYNAMETA_UMFPACK_2BY2"  # 'symmetric' (default) | 'keep'
@@ -210,6 +211,7 @@ def import_devsim():
     configure_math_libs()
     import devsim
     umfpack_2by2_guard()
+    umfpack_memory_guard()
     return devsim
 
 
@@ -326,3 +328,119 @@ def umfpack_2by2_guard() -> dict:
                            "nz(L+U) bound exceeds the symmetric one by more than {}x".format(_UMF_2BY2_BOUND_RATIO))
     _GUARD = guard
     return _GUARD
+
+
+# ---------------------------------------------------------------------------------------------------
+# UMFPACK 5.1: the 32-bit-index memory cap (2026-11-29)
+# ---------------------------------------------------------------------------------------------------
+# devsim's bundled UMFPACK 5.1 is the int (umfpack_di / umfpack_zi) build, and its Numeric object's work
+# area cannot exceed Int_MAX / sizeof(Unit) - 1 Units (umfpack_numeric.c line 623, umf_get_memory.c line 98;
+# Unit = 8 bytes: 2 GiB) whatever RAM the machine has; a single allocation is also capped at Int_MAX bytes
+# (umf_malloc.c line 68). Past it umfpack_numeric returns UMFPACK_ERROR_out_of_memory, which devsim's shim
+# turns into "umfpack numeric failed" (umfpack_loader.umf_control.error_on_result). Info indices
+# (umfpack.h 5.1): [0] status, [1] n_row, [2] nz, [46] UMFPACK_VARIABLE_PEAK = the peak size of that work
+# area in Units for this factorization (MEASURED against [41] UMFPACK_PEAK_MEMORY: within 1 %). The
+# symbolic step's estimates ([20], [21]) are no usable predictor: 3.3-4.2x the cap on every symbolic step of
+# a 151,173-unknown 2-D mesh whose numeric steps used 0.01-0.92 of it (2026-11-24 nightly root cause).
+UMFPACK_MEMORY_CAP_UNITS = (2 ** 31 - 1) / 8.0 - 1.0
+# solve_dc warns (AdvisoryWarning, once per device per band) when a solve's largest factorization used at
+# least this fraction of the cap: within 2x of the hard failure, where iterate-to-iterate fill swings of
+# 2.5x near a solution (corner 0.5 nm: equilibrium 0.21 -> bias 0.52) and 5x on a wandering Newton were
+# MEASURED.
+UMFPACK_MEMORY_WARN_FRACTION = 0.5
+_UMF_MEMORY_BANDS = (0.5, 0.75, 0.9)
+_UMF_INFO_VARIABLE_PEAK = 46
+_UMF_ERROR_OUT_OF_MEMORY = -1
+_MEMORY: dict | None = None
+
+
+def _out_of_memory_message(n, nz, rec) -> str:
+    peak = ("{:.2f} of the cap ({} unknowns)".format(rec["peak_fraction"], rec["peak_n"])
+            if rec["numeric"] else "none")
+    return (
+        "umfpack numeric failed: UMFPACK_ERROR_out_of_memory factorizing the {n} x {n} Jacobian ({nz} "
+        "nonzeros). devsim's bundled UMFPACK 5.1 is the 32-bit-index build: its LU work area is capped at "
+        "Int_MAX bytes = 2 GiB HOWEVER MUCH RAM THE MACHINE HAS (umfpack_numeric.c / umf_get_memory.c: "
+        "Int_MAX / sizeof(Unit) - 1 Units), so on a machine with RAM to spare this is that cap, not the "
+        "machine running out of memory. The fill of LU follows the matrix VALUES (threshold pivoting), not "
+        "only its pattern: a Newton iterate far from the solution can need several times the memory of the "
+        "converged state (MEASURED 0.18-0.92 of the cap across the iterates of one 151k-unknown 2-D mesh). "
+        "Largest factorization that succeeded in this process: {peak}. Remedies: start the Newton closer to "
+        "the solution (dc_solve.solve_equilibrium_start at zero bias; smaller bias steps) or reduce the "
+        "unknowns (a coarser or graded mesh); another direct solver (pip `mkl`: MKL-PARDISO, devsim_env "
+        "module docstring) does not use this UMFPACK build.".format(n=n, nz=nz, peak=peak))
+
+
+def _wrap_umfpack_numeric(original, rec):
+    """umfpack_memory_guard's wrapper of umf_control.numeric(self, matrix, Symbolic) around `original`, recording
+    into `rec` (separate so its two paths can be gated without a 2 GiB factorization)."""
+    def numeric(self, matrix, Symbolic):
+        try:
+            num = original(self, matrix, Symbolic)
+        except RuntimeError as exc:
+            if getattr(self, "status", None) != _UMF_ERROR_OUT_OF_MEMORY:
+                raise
+            rec["out_of_memory"] += 1
+            n = getattr(matrix, "n", "?")
+            try:
+                nz = int(matrix.AP[int(n)])
+            except Exception:                           # noqa: BLE001 -- the message must not fail
+                nz = "?"
+            raise RuntimeError(_out_of_memory_message(n, nz, rec)) from exc
+        rec["numeric"] += 1
+        frac = float(self.Info[_UMF_INFO_VARIABLE_PEAK]) / UMFPACK_MEMORY_CAP_UNITS
+        if frac > rec["peak_fraction"]:
+            rec["peak_fraction"], rec["peak_n"] = frac, int(getattr(matrix, "n", 0))
+        if frac > rec["window_peak"]:
+            rec["window_peak"] = frac
+        return num
+    return numeric
+
+
+def umfpack_memory_guard() -> dict:
+    """Make the 2 GiB cap of devsim's bundled UMFPACK 5.1 visible (module comment above). Returns the (live)
+    record {'installed': bool, 'reason': str, 'numeric': int (successful numeric factorizations seen),
+    'peak_fraction': float (largest UMFPACK_VARIABLE_PEAK seen / UMFPACK_MEMORY_CAP_UNITS), 'peak_n': int
+    (its matrix size), 'window_peak': float (the same since dc_solve last reset it), 'out_of_memory': int}.
+    Idempotent; called by import_devsim().
+
+    WHAT IT DOES. It wraps devsim.umfpack.umfpack_loader.umf_control.numeric, the one call through which
+    every numeric factorization of devsim's UMFPACK shim goes (real and complex). (1) A factorization that
+    fails with UMFPACK_ERROR_out_of_memory re-raises as RuntimeError whose message still starts with
+    devsim's own "umfpack numeric failed" and then names the cap, the matrix size, the largest
+    factorization that succeeded in this process and the remedies; devsim prints it under "DEVSIM FATAL:
+    while factorizing matrix using python solver". Every other status raises exactly as before. (2) A
+    successful factorization records its peak against the cap; it never warns from inside devsim's
+    callback (a warning escalated to an error there, as the test suite's filterwarnings=error does, would
+    itself abort the factorization). dc_solve.solve_dc reads 'window_peak' after its solve and raises the
+    AdvisoryWarning (UMFPACK_MEMORY_WARN_FRACTION).
+    It changes no numbers: the factorization, its Control and its Info are devsim's own. Not installed
+    (reason says why) when devsim did not load its UMFPACK shim (another direct solver) or the loader lacks
+    the expected names."""
+    global _MEMORY
+    if _MEMORY is not None:
+        return _MEMORY
+    rec = {"installed": False, "reason": "", "numeric": 0, "peak_fraction": 0.0, "peak_n": 0,
+           "window_peak": 0.0, "out_of_memory": 0}
+    loader = sys.modules.get("devsim.umfpack.umfpack_loader")
+    ctl_cls = getattr(loader, "umf_control", None) if loader is not None else None
+    if "devsim.umfpack.umfshim" not in sys.modules or ctl_cls is None:
+        rec["reason"] = "devsim did not load its UMFPACK 5.1 shim (another direct solver)"
+    elif not callable(getattr(ctl_cls, "numeric", None)):
+        rec["reason"] = "devsim.umfpack.umfpack_loader has an unexpected layout"
+    else:
+        original = ctl_cls.numeric
+        numeric = _wrap_umfpack_numeric(original, rec)
+        numeric.dynameta_original = original
+        ctl_cls.numeric = numeric
+        rec["installed"] = True
+        rec["reason"] = ("an out-of-memory factorization names the 2 GiB cap; each factorization's peak is "
+                         "recorded against it")
+    _MEMORY = rec
+    return _MEMORY
+
+
+def umfpack_memory_band(fraction: float) -> "float | None":
+    """The highest of the advisory bands (0.5, 0.75, 0.9 of the cap) that `fraction` reaches, else None."""
+    hit = [b for b in _UMF_MEMORY_BANDS if fraction >= b]
+    return hit[-1] if hit else None

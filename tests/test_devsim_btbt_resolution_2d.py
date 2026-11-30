@@ -203,9 +203,14 @@ def _zener_2d(dev, h):
     import _btbt_nonlocal_child as C
     N, kw = _region_args()
     xl = [(k * h, h) for k in range(int(round(ZL / h)) + 1)]
+    # Started from the built-in seed (presolve=False), not build_2d's quasi-equilibrium start: at h = 0.25 nm DEVSIM's
+    # tensor mesh of this 3 nm strip keeps 2874 of its 2880 triangles and no edge along either contact line, so it
+    # lists no contact elements and the closure cannot read the contacts' quasi-Fermi level (it refuses; MEASURED
+    # 2026-11-29). From the seed the full model converges in 13 steps at both h (MEASURED); until 2026-11-29 this
+    # device had build_2d's frozen-carrier presolve.
     with P._quiet():
         C.build_2d(dev, xl, [(0.0, 1e-9), (3e-9, 1e-9)], "ifelse(x < {}, {}, {})".format(ZC, -N, N),
-                   n_i=kw["n_i_m3"], tau=1e-3, local=TN.SILICON_HURKX)
+                   n_i=kw["n_i_m3"], tau=1e-3, local=TN.SILICON_HURKX, presolve=False)
         P._solve()
     return "lo_bias"
 
@@ -377,8 +382,9 @@ def test_q3_3d_solved_zener_warns_like_the_1d_twin(lateral):
     on the junction column, and the value is unchanged by the check.
     The 6507-equation 3-D device is solved in a FRESH interpreter (_child): in an xdist worker that had run many
     DEVSIM tests before it, DEVSIM's UMFPACK allocation failed once ("OUT OF MEMORY / bad allocation", v0.16 full
-    run; the same test passed alone and on a rerun). An allocator failure is retried once, logged, and reported
-    as such if it recurs -- a physics assertion is never retried."""
+    run; the same test passed alone and on a rerun). That cannot have been the 2 GiB cap of DEVSIM's UMFPACK 5.1
+    (even a DENSE factor of 6507 unknowns is 0.34 GB), so it was the worker's process memory. Since 2026-11-29 an
+    allocator failure is reported at once, named, and never retried (_child)."""
     r = _child("Q._q3_measure()", "q3 3-D Kuhn-bar Zener")
     assert r["I_chk"] == r["I"]
     meas = r["I"] / lateral["ref"][0.9] - 1.0
@@ -416,8 +422,9 @@ def _slant_cv_doping(h):
 
 
 def _device_2d(geom, h, dev):
-    """Build and pre-solve the corner (uniform h) or the CV-averaged slant (module comment); returns the width
-    [m] the current is divided by (1 for the corner: per depth)."""
+    """Build the corner (uniform h) or the CV-averaged slant (module comment) and bring it to its zero-bias start
+    (build_2d's quasi-equilibrium start); returns the width [m] the current is divided by (1 for the corner: per
+    depth). The first full-model solve is the caller's first biased one (_at_bias, relative 1e-10)."""
     import _btbt_nonlocal_child as C
     N, kw = _region_args()
     if geom == "corner":
@@ -439,19 +446,17 @@ def _device_2d(geom, h, dev):
         dop = _slant_cv_doping(h)
         contacts = [("lo", 0.0, 0.0, 0.0, SLANT_LY), ("hi", ZL, ZL, 0.0, SLANT_LY)]
         W = SLANT_LY
-    from dynameta.carriers import eq_registry as _R
+    # The start (2026-11-29, docs/audit/2026-11-29-nightly-equilibrium-start.md): build_2d's quasi-equilibrium start
+    # replaced a frozen-carrier Poisson pre-solve (a Laplace start) + a 400-step full solve at relative 1e-8. From
+    # the Laplace start the full Newton wandered (~125 steps at 0.25 nm) and its LU fill with it: up to 0.92 of the
+    # 2 GiB cap of devsim's 32-bit UMFPACK 5.1 on this box (0.18 near the solution), past it on CI runners (the
+    # nightly's "umfpack numeric failed", 2026-11-17 .. 11-29). From this start the 0.25 nm slant peaks at 0.24.
+    # No zero-bias full solve follows: the slant's centre node is psi = 0 by symmetry (|psi| 9.5e-16 V), where
+    # DEVSIM's relative test is an absolute 1e-18 V test at relative 1e-8 that round-off meets only by chance
+    # (MEASURED at 0.25 nm: 15 steps between 2.6e-8 and 3.5e-7 before one passed), and every reference here is
+    # at a bias, where no node sits at psi = 0.
     with P._quiet():
-        # the child's Poisson pre-solve allows 100 Newton steps; the 1 nm CV-averaged slant needs 192 (MEASURED)
-        C.build_2d(dev, xl, yl, dop, n_i=kw["n_i_m3"], tau=1e-3, contacts=contacts, local=TN.SILICON_HURKX,
-                   presolve=False)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.delete_by_name(dev, ceq)
-        ds.solve(type="dc", absolute_error=1e10, relative_error=1e-8, maximum_iterations=400)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.reapply_by_name(dev, ceq)
-        # the equilibrium start at relative 1e-8: at 1e-10 the 1 nm slant's zero-bias Newton stalls on its round-off
-        # floor (MEASURED, no convergence in 400 steps); every biased solve below runs at 1e-10
-        ds.solve(type="dc", absolute_error=1e12, relative_error=1e-8, maximum_iterations=400)
+        C.build_2d(dev, xl, yl, dop, n_i=kw["n_i_m3"], tau=1e-3, contacts=contacts, local=TN.SILICON_HURKX)
     return W
 
 
@@ -602,17 +607,19 @@ def test_q6_limitation_abrupt_junction_across_the_mesh_is_not_covered():
     assert I_chk / SLANT_REF[0.9] - 1.0 == meas
 
 
-# DEVSIM allocator failures (its UMFPACK factorisation or a C++ allocation running out of memory): what F4 of the
-# v0.16 full run saw on large meshes under load, never a physics result
-_ALLOCATOR_FAILURES = ("OUT OF MEMORY", "bad allocation", "umfpack numeric failed", "std::bad_alloc")
+# DEVSIM allocator failures (its UMFPACK factorisation or a C++ allocation running out of memory). Until 2026-11-29 an
+# allocator failure was retried once in a fresh interpreter; that retry masked the real cause of the slant
+# reference's nightly failures (a Laplace start whose wandering Newton passed the 2 GiB cap of devsim's 32-bit
+# UMFPACK 5.1 on some iterates; docs/audit/2026-11-29-nightly-equilibrium-start.md). A failure is now reported at once,
+# named, never retried: a memory failure on these meshes is a defect to find, not a draw to repeat.
+_ALLOCATOR_FAILURES = ("OUT OF MEMORY", "out_of_memory", "bad allocation", "umfpack numeric failed", "std::bad_alloc")
 
 
 def _child(expr, what, timeout=3600):
     """Evaluate `expr` (this module imported as Q) in a FRESH interpreter and return its JSON result, so no large
     mesh shares a worker's DEVSIM memory with the meshes before it (the measurements ran one mesh per process).
-    An allocator failure (_ALLOCATOR_FAILURES in the child's output) is retried ONCE in another fresh interpreter,
-    with the reason printed (captured into the test report); if it recurs the test FAILS naming the allocator
-    failure. Any other failure, and every assertion on the result, is never retried."""
+    Any failure fails the test at once and is never retried; an allocator failure (_ALLOCATOR_FAILURES in the
+    child's output) is named as such, with the child's output."""
     import json
     import os
     import subprocess
@@ -621,36 +628,28 @@ def _child(expr, what, timeout=3600):
     code = ("import json, sys; sys.path.insert(0, {here!r}); import test_devsim_btbt_resolution_2d as Q; "
             "print('RESULT ' + json.dumps({expr}))").format(here=here, expr=expr)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if isinstance(p, str) and p))
-    tails = []
-    for attempt in (1, 2):
-        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=timeout)
-        lines = [ln for ln in out.stdout.splitlines() if ln.startswith("RESULT ")]
-        if out.returncode == 0 and lines:
-            return json.loads(lines[-1][7:])
-        text = out.stdout[-4000:] + out.stderr[-4000:]
-        alloc = [m for m in _ALLOCATOR_FAILURES if m in text]
-        if not alloc:
-            pytest.fail("{}: child failed (rc {}), not an allocator failure:\n{}".format(what, out.returncode,
-                                                                                       out.stderr[-3000:]))
-        tails.append(text[-1500:])
-        print("[{}] DEVSIM allocator failure in child attempt {} ({}); {}".format(
-            what, attempt, ", ".join(alloc), "retrying once in a fresh interpreter" if attempt == 1 else "giving up"),
-            flush=True)
-    pytest.fail("{}: DEVSIM ALLOCATOR FAILURE in two fresh interpreters ({}); this is a memory failure of the "
-                "solver, not a result. Last output:\n{}".format(what, ", ".join(alloc), tails[-1]))
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=timeout)
+    lines = [ln for ln in out.stdout.splitlines() if ln.startswith("RESULT ")]
+    if out.returncode == 0 and lines:
+        return json.loads(lines[-1][7:])
+    text = out.stdout[-4000:] + out.stderr[-4000:]
+    alloc = [m for m in _ALLOCATOR_FAILURES if m in text]
+    if alloc:
+        pytest.fail("{}: DEVSIM ALLOCATOR FAILURE ({}), not retried: a memory failure of the solver, not a result. "
+                    "Output:\n{}".format(what, ", ".join(alloc), text[-3000:]))
+    pytest.fail("{}: child failed (rc {}):\n{}".format(what, out.returncode, out.stderr[-3000:]))
 
 
-def test_child_retries_an_allocator_failure_once_and_never_a_result(capsys):
-    """_child's contract (F4 of the v0.16 full run): an allocator failure in the child is retried ONCE with the
-    reason printed, and if it recurs the test fails NAMING the allocator failure; any other child failure fails
-    at once, without a retry. (The expressions raise in the child; nothing is solved.)"""
-    with pytest.raises(pytest.fail.Exception, match="ALLOCATOR FAILURE in two fresh interpreters"):
+def test_child_reports_an_allocator_failure_at_once_and_never_retries(capsys):
+    """_child's contract (2026-11-29): an allocator failure in the child fails the test at once NAMING it, with no
+    retry; any other child failure fails at once too, not named as one. (The expressions raise in the child;
+    nothing is solved.)"""
+    with pytest.raises(pytest.fail.Exception, match=r"ALLOCATOR FAILURE \(umfpack numeric failed\), not retried"):
         _child("(_ for _ in ()).throw(RuntimeError('DEVSIM FATAL: umfpack numeric failed'))", "probe-a", timeout=300)
-    out = capsys.readouterr().out
-    assert "attempt 1 (umfpack numeric failed); retrying once" in out and "attempt 2" in out and "giving up" in out
-    with pytest.raises(pytest.fail.Exception, match="not an allocator failure"):
+    with pytest.raises(pytest.fail.Exception, match="child failed") as e:
         _child("(_ for _ in ()).throw(ValueError('a physics refusal'))", "probe-b", timeout=300)
-    assert "retrying" not in capsys.readouterr().out
+    assert "ALLOCATOR" not in str(e.value)
+    assert "retry" not in capsys.readouterr().out
 
 
 def _at_bias_child(geom, h, vr):
@@ -666,22 +665,25 @@ CORNER_I = {2e-9: 2.408494791649435e-06, 1e-9: 1.8989596990983665e-06, 0.5e-9: 1
 @pytest.mark.slow
 @pytest.mark.parametrize("geom", ["corner", "slant"])
 def test_q4_q6_references_reproduce_and_the_band_holds_at_every_mesh(geom):
-    """@slow (MEASURED 99 s corner / ~16 min slant; one fresh interpreter per mesh, _at_bias_child).
-    CORNER: re-measures the 2 and 1 nm currents behind the stored reference (to 1e-6 relative: the Newton tolerance
-    amplified by B/E is ~1e-9; the rest covers platform BLAS differences), checks the band [1, 2] at both against
-    CORNER_REF (MEASURED 1.20 / 1.18) and the second order of the measured error (2 -> 1 nm: MEASURED 3.80, inside
-    [3.5, 4.5]; k h = 2.7 at 2 nm is pre-asymptotic). The 58081-node 0.5 nm mesh of the reference is NOT re-run
-    here: its factorisation fails intermittently inside the suite ("umfpack numeric failed", MEASURED 2 of 4 runs,
-    in-process and in a child; inferred: DEVSIM's 32-bit UMFPACK near its memory limit), while it converged in both
-    standalone runs that measured it (CORNER_I, audit note section 9).
+    """@slow (MEASURED 373 s corner, with its 0.5 nm mesh / 341 s slant, on the Windows dev box 2026-11-29: ~16 min
+    for the slant from the old Laplace start; one fresh interpreter per mesh, _at_bias_child).
+    CORNER: re-measures the 2, 1 and 0.5 nm currents behind the stored reference (each to 1e-6 relative: the Newton
+    tolerance amplified by B/E is ~1e-9; the rest covers platform BLAS differences) and the reference itself
+    (Richardson 1 / 0.5 nm, to 1e-6), checks the band [1, 2] at all three against CORNER_REF (MEASURED 1.20 / 1.18 /
+    1.19) and the second order of the measured error (2 -> 1 nm: MEASURED 3.80, inside [3.5, 4.5]; k h = 2.7 at 2 nm
+    is pre-asymptotic). The 58081-node 0.5 nm mesh was left out from 2026-11-08 to 11-29 ("umfpack numeric failed",
+    2 of 4 runs): the same Laplace start as the slant's failures (_device_2d comment); from the quasi-equilibrium
+    start its largest factorization uses 0.47 of devsim's UMFPACK cap (MEASURED 2026-11-29).
     SLANT: re-measures the reference (Richardson 0.5 / 0.25 nm, 50391 nodes; to 1e-6) and checks that both meshes
     are silent and within 1 % (estimates +0.22 / +0.07 %, measured -0.26 / -0.07 %)."""
-    hs = (2e-9, 1e-9) if geom == "corner" else (0.5e-9, 0.25e-9)
+    hs = (2e-9, 1e-9, 0.5e-9) if geom == "corner" else (0.5e-9, 0.25e-9)
     rows = {h: _at_bias_child(geom, h, 0.9) for h in hs}
     if geom == "corner":
         for h in hs:
             assert abs(rows[h][1] / CORNER_I[h] - 1.0) <= 1e-6, (h, rows[h], CORNER_I[h])
             assert 1.0 <= rows[h][0] / (rows[h][1] / CORNER_REF[0.9] - 1.0) <= 2.0, (h, rows[h])
+        ref = (4.0 * rows[0.5e-9][1] - rows[1e-9][1]) / 3.0
+        assert abs(ref / CORNER_REF[0.9] - 1.0) <= 1e-6, (ref, CORNER_REF[0.9])
         order = (rows[2e-9][1] / CORNER_REF[0.9] - 1.0) / (rows[1e-9][1] / CORNER_REF[0.9] - 1.0)
         assert 3.5 <= order <= 4.5, order
     else:
