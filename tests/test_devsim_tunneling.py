@@ -37,6 +37,7 @@ import pytest
 
 ds = pytest.importorskip("devsim")
 
+from dynameta.carriers import dc_solve as DC                                 # noqa: E402
 from dynameta.carriers import eq_registry as _R                              # noqa: E402
 from dynameta.carriers import physics_bipolar_dd as BP                       # noqa: E402
 from dynameta.carriers import physics_equilibrium as PE                      # noqa: E402
@@ -114,11 +115,10 @@ def _build_zener(device, btbt):
     for v, m in (("Potential", "_seed"), ("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
         ds.set_node_values(device=device, region="b", name=v,
                            values=ds.get_node_model_values(device=device, region="b", name=m))
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(device, ceq)
-    _solve(1e10, 1e-8)                                      # Poisson-only pre-solve
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(device, ceq)
+    # the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start; until 2026-11-29 a frozen-carrier
+    # Poisson presolve, a Laplace start), then the zero-bias full solve. MEASURED 2026-11-29, Newton steps (start +
+    # full): 12 + 12 -> 13 + 2. The re-opened continuity equations carry their recorded kwargs unchanged (test d1).
+    DC.solve_equilibrium_start(device, "b")
     _solve()
 
 

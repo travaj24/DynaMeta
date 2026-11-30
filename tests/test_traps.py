@@ -363,11 +363,13 @@ def _mos(dev, it):
     nox = len(_vals(dev, "ox", "x"))
     ds.set_node_values(device=dev, region="ox", name="Potential", values=[psib] * nox)
     ds.set_parameter(device=dev, name="gate_bias", value=psib)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    _solve(1e-10, 1e-12, 100)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+    # the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start; the gate is a Poisson contact, both
+    # carriers refer to 'body'). Until 2026-11-29 a Poisson solve with the carriers frozen at the seed: harmless on
+    # this uniform body at flat band, converted for one recipe. MEASURED 2026-11-29, Newton steps (start + full)
+    # with no traps: 1 + 1 -> 1 + 1.
+    from dynameta.carriers import dc_solve as DC
+    with _quiet():
+        DC.solve_equilibrium_start(dev, "si")
     _solve(1e12, 1e-10)
     return psib
 

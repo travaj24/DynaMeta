@@ -202,15 +202,32 @@ def diode_1d(dev, lines, net_doping, *, n_i, tau, eps_r, mu_n, mu_p, extended, c
         ds.node_model(device=dev, region="bulk", name="_seed_psi",
                       equation=BP.equilibrium_seed_psi_expr(None))
     _seed(dev, ("Potential", "Electrons", "Holes"))
-    if presolve:                                       # frozen-carrier Poisson first (1-D recipe)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.delete_by_name(dev, ceq)
-        _solve(dev, 1e10, 1e-10, 100)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.reapply_by_name(dev, ceq)
-        _seed(dev, ("Electrons", "Holes"))
+    if presolve:
+        _equilibrium_start(dev)
     _solve(dev, ae, re)
     return dev
+
+
+def _equilibrium_start(dev):
+    """The zero-bias start of diode_1d: dc_solve.solve_equilibrium_start (both carriers closed on one quasi-Fermi
+    level, solved, re-opened; with circuit=True 'hi' is circuit-driven, both refer to 'lo' and the closed solve
+    tests the devices only). Until 2026-11-29 a Poisson solve with the carriers frozen at the neutral seed, then
+    re-seeded (a Laplace start; docs/audit/2026-11-29-nightly-equilibrium-start.md) -- kept here ONLY for --root
+    on a checkout whose dc_solve predates the helper, so --compare runs each tree's own start. MEASURED Newton
+    steps (start + full) 2026-11-29, old -> new: the fingerprint Si diode 11 + 14 -> 12 + 2; the gate-B p+n diode,
+    extended, 15 + 71 -> 18 + 1 (G_dc unchanged; double still fails, its p+ hole update floors at 1.06e9 > 1e8)."""
+    from dynameta.carriers import dc_solve as DC
+    start = getattr(DC, "solve_equilibrium_start", None)
+    if start is not None:
+        with quiet():
+            start(dev, "bulk")
+        return
+    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
+        _R.delete_by_name(dev, ceq)
+    _solve(dev, 1e10, 1e-10, 100)
+    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
+        _R.reapply_by_name(dev, ceq)
+    _seed(dev, ("Electrons", "Holes"))
 
 
 def _seed(dev, names):
@@ -439,7 +456,7 @@ def gate_d_leakage():
 
 def cost_1d():
     """Wall time [s] extended vs double: GaN ramp 0 -> 1.5 V (16 Newton solves, 317 nodes) and the
-    p+n equilibrium build (presolve + coupled Newton, 2 contacts)."""
+    p+n equilibrium build (equilibrium start + coupled Newton, 2 contacts)."""
     out = {}
     for ext in (False, True):
         t0 = time.perf_counter()

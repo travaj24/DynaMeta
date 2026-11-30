@@ -168,12 +168,16 @@ def _seed_kinetic(dev):
 
 
 def _presolve(dev, region="b"):
-    from dynameta.carriers import eq_registry as _R
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    solve(1e10, 1e-10, 100)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+    """The zero-bias quasi-equilibrium start of `region` (dc_solve.solve_equilibrium_start: both carriers closed on
+    one quasi-Fermi level, solved, re-opened), then the kinetic trap levels re-seeded at the solved carriers. Until
+    2026-11-29 a Poisson solve with the carriers frozen at the neutral seed (a Laplace start; docs/audit/
+    2026-11-29-nightly-equilibrium-start.md). build_mos passes only the semiconductor region (its gate is a
+    Poisson contact); build_fdt_diode's 'hi' is circuit-driven (both carriers refer to 'lo', the devices-only
+    criterion). MEASURED 2026-11-29, Newton steps (start + the zero-bias full solve), old -> new: build_junction
+    zener 12 + 14 -> 20 + 1, diode 11 + 14 -> 22 + 1; build_mos 11 + 12 -> 5 + 1; sc_jacobian_2d 12 + 15 -> 17 + 1;
+    build_fdt_diode 9 -> 13 (fdt_ratio's first solve 11 -> 3)."""
+    from dynameta.carriers import dc_solve as _DC
+    _DC.solve_equilibrium_start(dev, region)
     _seed_kinetic(dev)
 
 

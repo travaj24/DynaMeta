@@ -99,8 +99,10 @@ def test_gate_b_heavy_doping_double_cannot_converge():
 
 @pytest.mark.xfail(strict=True, reason="DEVSIM factorizes and solves the ssac system in DOUBLE even "
                    "with extended_solver (float128 preconditioners cast to double): Re Y(1 Hz) = "
-                   "+5.995e-5 vs G0 = 2.582e-5 on this diode (driven at the n end; -0.0727 driven "
-                   "at the p+ end). A strict xfail, so a DEVSIM that fixes it flags this note.")
+                   "-3.707e-5 vs G0 = 2.582e-5 on this diode, driven at the n end (MEASURED "
+                   "2026-11-29 from the quasi-equilibrium start; +5.995e-5 from the old frozen-"
+                   "carrier start: state dependent); -0.0727 driven at the p+ end. A strict xfail, "
+                   "so a DEVSIM that fixes it flags this note.")
 def test_gate_b_ssac_reaches_oracle_in_extended():
     b = _ppn(True)
     assert abs(b["ReY_1Hz"] / b["G_oracle"] - 1.0) < 0.1, b

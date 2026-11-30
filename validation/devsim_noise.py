@@ -51,6 +51,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dynameta.carriers.devsim_env import import_devsim  # noqa: E402
 ds = import_devsim()
+from dynameta.carriers import dc_solve as DC                              # noqa: E402
 from dynameta.carriers import eq_registry as _R                           # noqa: E402
 from dynameta.carriers import noise_analysis as NA                        # noqa: E402
 from dynameta.carriers import physics_bipolar_dd as BP                    # noqa: E402
@@ -166,15 +167,21 @@ def bipolar_1d(dev, lines, net_doping, *, n_i, tau, drive="voltage", presolve=Tr
         ds.node_model(device=dev, region="bulk", name="_seed_psi",
                       equation=BP.equilibrium_seed_psi_expr(BP.fd_shift_model(dev, "bulk")))
     _seed(dev, ("Potential", "Electrons", "Holes"))
-    if presolve and drive == "voltage":                 # frozen-carrier Poisson first (1-D recipe)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.delete_by_name(dev, ceq)
-        _solve(1e10, 1e-10, 100)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.reapply_by_name(dev, ceq)
-        _seed(dev, ("Electrons", "Holes"))
+    if presolve and drive == "voltage":                 # the zero-bias quasi-equilibrium start (EQUILIBRIUM_START)
+        with quiet():
+            DC.solve_equilibrium_start(dev, "bulk")
     _solve(ae)
     return dev
+
+
+# EQUILIBRIUM_START (2026-11-29, docs/audit/2026-11-29-nightly-equilibrium-start.md): bipolar_1d and
+# build_shot_diode start from dc_solve.solve_equilibrium_start (both carriers closed on one quasi-Fermi level,
+# referred to 'lo': 'hi' is circuit-driven, so the closed solve tests the devices only). Until 2026-11-29 they
+# solved Poisson with the carriers frozen at the neutral seed (a Laplace start: the built-in step smeared over the
+# device) and re-seeded the carriers; with the circuit at zero current that presolve's relative 1e-10 test sat on
+# the source current's round-off (ZERO_UNKNOWN_NOTE). MEASURED 2026-11-29, Newton steps (start + full), old ->
+# new: test_devsim_noise's 1e22 diode 84 + 10 -> 12 + 2; the FDT diode (gate B) 8 + 14 -> 10 + 2; build_shot_diode
+# 15 + 67 -> 18 + 2 (then the same 4 steps per bias; I(0.3 V) equal to 15 digits).
 
 
 def _seed(dev, names, region="bulk"):
@@ -798,12 +805,8 @@ def build_shot_diode():
         ds.node_model(device="shot", region="bulk", name="_seed_psi",
                       equation=BP.equilibrium_seed_psi_expr(None))
     _seed("shot", ("Potential", "Electrons", "Holes"))
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name("shot", ceq)
-    _solve(1e10, 1e-10, 100)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name("shot", ceq)
-    _seed("shot", ("Electrons", "Holes"))
+    with quiet():                                     # the quasi-equilibrium start (EQUILIBRIUM_START)
+        DC.solve_equilibrium_start("shot", "bulk")
     _solve(SHOT_AE)
     set_bias._v = {}
     return "shot"

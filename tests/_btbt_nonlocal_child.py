@@ -64,8 +64,8 @@ def _quiet():
 # closed steps and 1 full one. The closed solve's exit test (dc_solve.START_REL_TOL = 1e-3) is kept above the
 # round-off floor of a node where psi = 0 by symmetry (the slanted diode's x = 0.6 um column, the lateral Zener's
 # junction), exactly as the presolve's PRESOLVE_REL was; its absolute test is solve_dc's default, sized on every
-# live device. The 1-D build_zener keeps its frozen-carrier presolve at relative 1e-8: its gates are pinned on
-# its exact states.
+# live device. The 1-D build_zener takes the same start since 2026-11-29 (no gate pins its exact states; MEASURED
+# start + zero-bias full solve, Boltzmann and FD alike: 12 or 15 frozen-carrier steps + 12 -> 13 + 2).
 
 
 def _equilibrium_start(dev):
@@ -108,11 +108,7 @@ def build_zener(dev="z", *, fd=False, local=None, h_junction=0.2e-9, xj=ZXJ, len
         for v, m in (("Potential", "_seed"), ("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
             ds.set_node_values(device=dev, region="b", name=v,
                                values=ds.get_node_model_values(device=dev, region="b", name=m))
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.delete_by_name(dev, ceq)
-        ds.solve(type="dc", absolute_error=1e10, relative_error=1e-8, maximum_iterations=100)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.reapply_by_name(dev, ceq)
+        _equilibrium_start(dev)
     return dev
 
 

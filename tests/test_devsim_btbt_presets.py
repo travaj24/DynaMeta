@@ -48,6 +48,7 @@ import pytest
 
 ds = pytest.importorskip("devsim")
 
+from dynameta.carriers import dc_solve as DC                                 # noqa: E402
 from dynameta.carriers import eq_registry as _R                              # noqa: E402
 from dynameta.carriers import physics_bipolar_dd as BP                       # noqa: E402
 from dynameta.carriers import tunneling as TN                                # noqa: E402
@@ -147,12 +148,15 @@ def _zener(dev, btbt, N, ni, epsr, W, hj=0.2e-9, junction_edge=None):
     for v, m in (("Potential", "_seed"), ("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
         ds.set_node_values(device=dev, region="b", name=v,
                            values=ds.get_node_model_values(device=dev, region="b", name=m))
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    _solve(1e10, 1e-8)                                       # Poisson-only pre-solve
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+    with _quiet():                                           # the zero-bias quasi-equilibrium start (ZENER_START)
+        DC.solve_equilibrium_start(dev, "b")
     _solve()
+
+
+# ZENER_START (2026-11-29, docs/audit/2026-11-29-nightly-equilibrium-start.md): _zener starts from
+# dc_solve.solve_equilibrium_start, then the zero-bias full solve. Until 2026-11-29 a Poisson solve with the carriers
+# frozen at the neutral seed (a Laplace start). MEASURED 2026-11-29, Newton steps (start + full), old -> new: P4 Ge
+# sets 10 + 9 -> 11 + 1, InGaAs 11 + 10 -> 12 + 1; test_devsim_btbt_resolution's R2 Zener 14 + 13 -> 14 + 1.
 
 
 def _ramp(dev, v_from, v_to, steps=5):

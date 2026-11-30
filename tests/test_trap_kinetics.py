@@ -203,6 +203,7 @@ ds = pytest.importorskip("devsim")
 V = pytest.importorskip("validation.devsim_noise")
 from dynameta.carriers import physics_bipolar_dd as BP           # noqa: E402
 from dynameta.carriers import bipolar_options as BO              # noqa: E402
+from dynameta.carriers import dc_solve as DC                     # noqa: E402
 from dynameta.carriers import eq_registry as _R                  # noqa: E402
 from dynameta.warning_types import AdvisoryWarning               # noqa: E402
 
@@ -238,7 +239,8 @@ def _seed(dev, region="r"):
 def _diode(dev, traps, *, lines, doping, ae, re=1e-12, tau=1e-7, options=None, btbt=None, circuit=(),
            presolve=False):
     """1-D bipolar device on [(pos, ps, tag)] with contacts 'lo' / 'hi' (ohmic; those in `circuit` are
-    circuit-driven: 'hi' -> V1 on node vhi, 'lo' -> V2 on node vlo with NO ac part), solved at equilibrium."""
+    circuit-driven: 'hi' -> V1 on node vhi, 'lo' -> V2 on node vlo with NO ac part), solved at equilibrium.
+    presolve: False (the seed start), True (the quasi-equilibrium start) or "frozen" (_dl_device only)."""
     m = dev + "_m"
     ds.create_1d_mesh(mesh=m)
     for pos, ps, tag in lines:
@@ -263,7 +265,11 @@ def _diode(dev, traps, *, lines, doping, ae, re=1e-12, tau=1e-7, options=None, b
     if "lo" in circuit:
         ds.circuit_alter(name="V2", param="acreal", value=0.0)      # a grounded, AC-quiet second terminal
     _seed(dev)
-    if presolve:                                                     # frozen-carrier Poisson first
+    if presolve == "frozen":
+        # the frozen-carrier Poisson presolve (a Laplace start), kept ONLY for _dl_device: both its contacts are
+        # circuit-driven, so dc_solve.solve_equilibrium_start refuses it (no ohmic contact with a bias parameter),
+        # and the plain seed start (no presolve) fails its transient (MEASURED 2026-11-29: K1-6's transient_tr step
+        # at dt = 4e-8 does not converge)
         for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
             _R.delete_by_name(dev, ceq)
         _solve(1e-10, 1e-12)
@@ -271,6 +277,13 @@ def _diode(dev, traps, *, lines, doping, ae, re=1e-12, tau=1e-7, options=None, b
             _R.reapply_by_name(dev, ceq)
         for v, mm in (("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
             ds.set_node_values(device=dev, region="r", name=v, values=_vals(dev, mm).tolist())
+        PT.seed_kinetic_traps(dev)
+    elif presolve:
+        # the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start), the kinetic levels re-seeded at
+        # its carriers; until 2026-11-29 a Poisson solve with the carriers frozen at the seed, then re-seeded (a
+        # Laplace start). MEASURED 2026-11-29, Newton steps (start + full) on the composition case: 12 + 13 -> 13 + 1.
+        with V.quiet():
+            DC.solve_equilibrium_start(dev, "r")
         PT.seed_kinetic_traps(dev)
     # a circuit node at zero current never meets a relative test below ~1e-9 (its update is round-off
     # over ~0): 1e-8 there; the device rows converge to ~1e-15 regardless (DEVSIM's AND test per equation)
@@ -652,7 +665,7 @@ DL_VR = 5.0
 
 def _dl_device(dev, traps):
     return _diode(dev, traps, lines=DL_LINES, doping=DL_DOP, ae=1e13, re=1e-10, tau=1e3, circuit=("lo", "hi"),
-                  presolve=True)
+                  presolve="frozen")
 
 
 def _occ(dev, k):
@@ -910,13 +923,17 @@ def _mos_ac(dev, it, *, ps_i=0.05e-9):
     ds.set_node_values(device=dev, region="ox", name="Potential", values=[psib] * nox)
     ds.circuit_alter(name="V1", value=psib)
     _seed(dev, "si")
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    _solve(1e-10, 1e-12)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+    with V.quiet():                                  # the quasi-equilibrium start (MOS_START)
+        DC.solve_equilibrium_start(dev, "si")
     _solve(1e12, 1e-10)
     return psib
+
+
+# MOS_START (2026-11-29): the MOS fixtures (_mos_ac, _mos_2d, the 1-D twin of the 3-D stacked case) start from
+# dc_solve.solve_equilibrium_start on the silicon region (both carriers refer to 'body'; the gate is
+# circuit-driven, so the closed solve tests the devices only). Until 2026-11-29 a Poisson solve with the carriers
+# frozen at the seed: harmless on a uniform body at flat band, converted for one recipe. MEASURED Newton steps
+# (start + full), old -> new: _mos_ac 2 + 3 -> 3 + 1, _mos_2d 2 + 3 -> 3 + 1.
 
 
 def _mos_vg(psib, v_from, v_to, step=0.02):
@@ -1320,11 +1337,8 @@ def _mos_2d(dev, it, ylines, *, lx=60e-9):
     ds.set_node_values(device=dev, region="ox", name="Potential", values=[psib] * nox)
     ds.circuit_alter(name="V1", value=psib)
     _seed(dev, "si")
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    _solve(1e-10, 1e-12)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+    with V.quiet():                                  # the quasi-equilibrium start (MOS_START)
+        DC.solve_equilibrium_start(dev, "si")
     _solve(1e12, 1e-10)
     return psib
 
@@ -1804,11 +1818,8 @@ def test_conductance_method_3d_stacked_spec_equals_1d():
                        values=[psib] * len(_vals("k1d", "x", "oxide")))
     ds.circuit_alter(name="V1", value=psib)
     _seed("k1d", "semi")
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name("k1d", ceq)
-    _solve(1e-10, 1e-12)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name("k1d", ceq)
+    with V.quiet():                                  # the quasi-equilibrium start (MOS_START)
+        DC.solve_equilibrium_start("k1d", "semi")
     _solve(1e12, 1e-10)
     for v in np.linspace(psib, gate_v, 30)[1:]:
         ds.circuit_alter(name="V1", value=float(v))

@@ -137,16 +137,12 @@ def _device(dev, lines, net_doping, *, options=None, tau=1e-7, fd=False, ohmic=(
                                   equation="{} - {}_value".format(var, cm))
         devsim.contact_node_model(device=dev, contact=c, name="{}:{}".format(cm, var), equation="1")
         _R.record_contact_equation(dev, c, name=eq, node_model=cm, edge_current_model=cur)
-    if presolve:                                 # the 1-D diode recipe: frozen-carrier Poisson first
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.delete_by_name(dev, ceq)
-        _solve(1e10, 1e-10, 100)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.reapply_by_name(dev, ceq)
-        for var, src in (("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
-            devsim.set_node_values(device=dev, region="bulk", name=var,
-                                   values=devsim.get_node_model_values(device=dev, region="bulk",
-                                                                       name=src))
+    if presolve:
+        # the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start); until 2026-11-29 a Poisson
+        # solve with the carriers frozen at the seed, then re-seeded (a Laplace start). MEASURED 2026-11-29, Newton
+        # steps (start + full) on the BGN long diode: 15 + 17 -> 19 + 1.
+        from dynameta.carriers import dc_solve as DC
+        DC.solve_equilibrium_start(dev, "bulk")
 
 
 def _solve(abs_err=1e11, rel_err=1e-10, max_iter=80):
