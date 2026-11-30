@@ -79,8 +79,13 @@ def _vals(dev, name, region="bulk"):
 
 
 def _slab(dev, doping):
-    """Uniform 1-D Si slab [0, L], h = L/100, 'lo' grounded, 'hi' on circuit V1 (validation.devsim_noise)."""
-    V.bipolar_1d(dev, [(0.0, H, "lo"), (L, H, "hi")], "%.6e" % doping, n_i=NI, tau=TAU, ae=1e8)
+    """Uniform 1-D Si slab [0, L], h = L/100, 'lo' grounded, 'hi' on circuit V1 (validation.devsim_noise).
+    Started from the built-in seed (presolve=False): on a uniform slab the seed is the equilibrium, and the old
+    frozen-carrier presolve returned it unchanged. NOT bipolar_1d's quasi-equilibrium start: MEASURED 2026-11-29,
+    from it the carrier="both" refutation's solve (relative 1e-13, its circuit current ~0 by symmetry) cycles on
+    the circuit's relative test (1.5e-13 .. 3.9e-13, ZERO_UNKNOWN_NOTE) for all 60 steps; from the old start it
+    took 4 steps, from the seed 5 -- that solve's exit is decided by round-off whatever the start."""
+    V.bipolar_1d(dev, [(0.0, H, "lo"), (L, H, "hi")], "%.6e" % doping, n_i=NI, tau=TAU, ae=1e8, presolve=False)
     return dev
 
 

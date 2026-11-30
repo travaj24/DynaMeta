@@ -155,18 +155,18 @@ VRS = (0.9, 1.5)
 
 
 def _seed_and_presolve(dev):
-    from dynameta.carriers import eq_registry as _R
+    """The built-in seed, the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start), then the
+    zero-bias full solve. Until 2026-11-29 the start was a Poisson solve with the carriers frozen at the seed (a
+    Laplace start; docs/audit/2026-11-29-nightly-equilibrium-start.md). MEASURED 2026-11-29 (start + full Newton
+    steps), old -> new: 1-D 0.5 nm 23 + 12 -> 13 + 1, 0.0625 nm 13 + 12 -> 13 + 2; 3-D 0.5 nm 19 + 12 -> 13 + 1."""
+    from dynameta.carriers import dc_solve as DC
     BP.setup_equilibrium_seed_models(dev, "b")
     ds.node_model(device=dev, region="b", name="_seed",
                   equation=BP.equilibrium_seed_psi_expr(BP.fd_shift_model(dev, "b")))
     for v, m in (("Potential", "_seed"), ("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
         ds.set_node_values(device=dev, region="b", name=v, values=ds.get_node_model_values(device=dev, region="b",
                                                                                            name=m))
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    P._solve(1e10, 1e-8)                                      # Poisson-only pre-solve
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+    DC.solve_equilibrium_start(dev, "b")
     P._solve()
 
 
@@ -524,8 +524,12 @@ def test_q4_corner_2nm_the_unflagged_36_percent_mesh_now_warns_in_band():
 
 def _rotated_zener(dev, h, deg, rows=4, dv=1e-9):
     """The Q2 lateral Zener on a tensor mesh ROTATED by deg (in-memory gmsh mesh of the same right triangles,
-    contacts on the rotated ends): junction and mesh lines aligned, nothing axis-aligned."""
-    from dynameta.carriers import eq_registry as _R
+    contacts on the rotated ends): junction and mesh lines aligned, nothing axis-aligned. Started from the
+    quasi-equilibrium start (dc_solve.solve_equilibrium_start), then the zero-bias full solve at relative 1e-8.
+    Until 2026-11-29 a frozen-carrier Poisson presolve (a Laplace start) with 400-step limits; MEASURED 2026-11-29
+    (start + full Newton steps) at 0 / 30 / 61 deg: 29 + 12 / 122 + 11 / 88 + 12 before, 13 + 1 at every angle now
+    (the ramp after it: 8 steps per bias either way)."""
+    from dynameta.carriers import dc_solve as DC
     th = math.radians(deg)
     nu = int(round(ZL / h))
     U, V = np.meshgrid(np.arange(nu + 1) * h, np.arange(rows) * dv, indexing="ij")
@@ -562,12 +566,8 @@ def _rotated_zener(dev, h, deg, rows=4, dv=1e-9):
         for vv, m in (("Potential", "_seed"), ("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
             ds.set_node_values(device=dev, region="b", name=vv,
                                values=ds.get_node_model_values(device=dev, region="b", name=m))
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.delete_by_name(dev, ceq)
-        ds.solve(type="dc", absolute_error=1e10, relative_error=1e-8, maximum_iterations=400)   # 133 steps at 30 deg
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.reapply_by_name(dev, ceq)
-        ds.solve(type="dc", absolute_error=1e12, relative_error=1e-8, maximum_iterations=400)
+        DC.solve_equilibrium_start(dev, "b")
+        ds.solve(type="dc", absolute_error=1e12, relative_error=1e-8, maximum_iterations=100)
     return "pc_bias"
 
 

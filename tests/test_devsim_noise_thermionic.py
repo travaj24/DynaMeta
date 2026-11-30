@@ -210,8 +210,8 @@ def test_zero_current_circuit_floor_is_named_not_blamed_on_the_jacobian():
 
 def test_unmet_tests_bounds_the_unknown_only_when_it_is_provably_zero():
     """dc_solve._unmet_tests on DEVSIM-shaped info: rel = |dx_r| / (|x_r| + 1e-10) with |dx_r| <= abs gives
-    |x_r| <= abs / rel - 1e-10. The 2-D slanted diode's Laplace presolve (tests/_btbt_nonlocal_child.py,
-    PRESOLVE_ABS_V): Potential abs 1.46e-17 V, rel 1.46e-7 -> |psi| <= 0 at the worst node (a psi = 0
+    |x_r| <= abs / rel - 1e-10. The 2-D slanted diode's former Laplace presolve (tests/_btbt_nonlocal_child.py
+    until 2026-11-29): Potential abs 1.46e-17 V, rel 1.46e-7 -> |psi| <= 0 at the worst node (a psi = 0
     column); an ordinary unconverged potential (abs 1e-6, rel 1e-3 -> |psi| <= 1e-3) and an unmet ABSOLUTE
     test are NOT tagged, and a met test is not listed."""
     from dynameta.carriers import dc_solve as DC

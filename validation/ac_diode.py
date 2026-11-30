@@ -34,7 +34,6 @@ from dynameta.carriers.devsim_env import import_devsim   # D0: the ONE devsim im
 ds = import_devsim()
 
 from dynameta.carriers import physics_bipolar_dd as BP
-from dynameta.carriers import eq_registry as _R
 from dynameta.carriers import ac_analysis as AC
 from dynameta.carriers.physics_equilibrium import V_T, EPS0, Q_E
 
@@ -94,7 +93,12 @@ def build():
 
 
 def staged_equilibrium_solve():
-    """Seed equilibrium, potential-only pre-solve (freeze carriers), then coupled Newton at vp=0."""
+    """Seed equilibrium, the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start: both carriers
+    closed on one quasi-Fermi level, referred to 'n' -- 'p' is circuit-driven, so the closed solve tests the
+    devices only), then the coupled Newton at vp = 0. Until 2026-11-29 the start was a Poisson solve with the
+    carriers frozen at the seed, then re-seeded (a Laplace start; docs/audit/2026-11-29-nightly-equilibrium-
+    start.md). MEASURED 2026-11-29, Newton steps (start + full): 13 + 13 -> 13 + 5 (the ramp: 5 per step either way)."""
+    from dynameta.carriers import dc_solve as DC
     n0 = "ifelse(NetDoping > 0, {ce}, n_i^2/{ch})".format(ce=BP.CELEC, ch=BP.CHOLE)
     ds.node_model(device=DEVICE, region=REGION, name="_seed_psi",
                   equation="V_t*log({}/n_i)".format(n0))
@@ -102,16 +106,8 @@ def staged_equilibrium_solve():
                     ("Holes", "IntrinsicHoles")):
         ds.set_node_values(device=DEVICE, region=REGION, name=nm,
                            values=ds.get_node_model_values(device=DEVICE, region=REGION, name=src))
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(DEVICE, ceq)
     with _quiet():
-        ds.solve(type="dc", solver_type="direct", absolute_error=1e10, relative_error=1e-10,
-                 maximum_iterations=100)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(DEVICE, ceq)
-    for nm, src in (("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
-        ds.set_node_values(device=DEVICE, region=REGION, name=nm,
-                           values=ds.get_node_model_values(device=DEVICE, region=REGION, name=src))
+        DC.solve_equilibrium_start(DEVICE, REGION)
     _solve()
 
 

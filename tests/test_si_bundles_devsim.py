@@ -153,13 +153,12 @@ def _device(dev, lines, net_doping, *, options=None, statistics=None, fd=True, t
         devsim.contact_node_model(device=dev, contact=c, name="{}:{}".format(cm, var), equation="1")
         _R.record_contact_equation(dev, c, name=eq, node_model=cm, edge_current_model=cur)
     if presolve:
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.delete_by_name(dev, ceq)
-        _solve(1e10, 1e-10, 100)
-        for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-            _R.reapply_by_name(dev, ceq)
-        for var, src in (("Electrons", "IntrinsicElectrons"), ("Holes", "IntrinsicHoles")):
-            devsim.set_node_values(device=dev, region="bulk", name=var, values=_v(dev, src).tolist())
+        # the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start); until 2026-11-29 a Poisson
+        # solve with the carriers frozen at the seed, then re-seeded (a Laplace start). MEASURED 2026-11-29, Newton
+        # steps (start + full): house-bundle long diode 15 + 17 -> 19 + 1; FD zero-bias diodes 16 + 19 / 16 + 18 ->
+        # 19 + 3 / 22 + 3 (N = 1e25 / 1e26).
+        from dynameta.carriers import dc_solve as DC
+        DC.solve_equilibrium_start(dev, "bulk")
 
 
 def _house_options(**kw):

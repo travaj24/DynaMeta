@@ -130,7 +130,8 @@ def _solve(abs_err=ABS_ERR, rel_err=REL_ERR, max_iter=MAX_ITER):
 
 
 def staged_equilibrium_solve(verbose=False):
-    """(1) potential-only pre-solve; (2) seed carriers; (3) coupled Newton @ 0 V."""
+    """(1) the built-in seed; (2) the zero-bias quasi-equilibrium start; (3) coupled Newton @ 0 V."""
+    from dynameta.carriers import dc_solve as DC
     # Seed Potential from the built-in (charge-neutral) value: psi = V_t*log(n0/n_i) on the n-side,
     # -V_t*log(p0/n_i) on the p-side, PLUS the Fermi-Dirac degeneracy correction with the sign the
     # local doping type takes, whenever the region runs the FD g-factor (audit C-10). The expression
@@ -138,33 +139,24 @@ def staged_equilibrium_solve(verbose=False):
     # with fd_enhancement=False it is the legacy Boltzmann string bit-for-bit.
     ds.node_model(device=DEVICE, region=REGION, name="_seed_psi",
                   equation=BP.equilibrium_seed_psi_expr(BP.fd_shift_model(DEVICE, REGION)))
-    psi_seed = ds.get_node_model_values(device=DEVICE, region=REGION, name="_seed_psi")
-    n_seed = ds.get_node_model_values(device=DEVICE, region=REGION,
-                                      name="IntrinsicElectrons")
-    p_seed = ds.get_node_model_values(device=DEVICE, region=REGION,
-                                      name="IntrinsicHoles")
-    ds.set_node_values(device=DEVICE, region=REGION, name="Potential", values=psi_seed)
-    ds.set_node_values(device=DEVICE, region=REGION, name="Electrons", values=n_seed)
-    ds.set_node_values(device=DEVICE, region=REGION, name="Holes", values=p_seed)
+    for nm, src in (("Potential", "_seed_psi"), ("Electrons", "IntrinsicElectrons"),
+                    ("Holes", "IntrinsicHoles")):
+        ds.set_node_values(device=DEVICE, region=REGION, name=nm,
+                           values=ds.get_node_model_values(device=DEVICE, region=REGION, name=src))
 
-    # (1) potential-only pre-solve: freeze the two continuity equations. This is a
-    # Poisson-only solve (V-unit residual) so the tight 1e10 abs / 1e-10 rel apply.
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(DEVICE, ceq)
-    _solve(1e10, 1e-10, 100)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(DEVICE, ceq)
+    # (2) the quasi-equilibrium start (dc_solve.solve_equilibrium_start): both carriers closed on one
+    # quasi-Fermi level, the nonlinear Poisson problem solved, both re-opened -- at zero bias that IS the
+    # equilibrium, the built-in step where the doping puts it. Until 2026-11-29 this step was a Poisson
+    # solve with the carriers FROZEN at the neutral seed, then re-seeded: a Laplace start, the step smeared
+    # across the device (docs/audit/2026-11-29-nightly-equilibrium-start.md). MEASURED Newton steps
+    # (start + full) on build_diode(True), 2026-11-29: 14 + 12 -> 13 + 1 (the ramp to +0.3 V: 4 per step either
+    # way, the current equal to 15 digits).
+    with _quiet():
+        DC.solve_equilibrium_start(DEVICE, REGION)
     if verbose:
         psi = np.array(ds.get_node_model_values(device=DEVICE, region=REGION, name="Potential"))
-        print("[t]   pre-solve Potential range = [{:.4f}, {:.4f}] V (Vbi~{:.4f})".format(
+        print("[t]   equilibrium start Potential range = [{:.4f}, {:.4f}] V (Vbi~{:.4f})".format(
             psi.min(), psi.max(), psi.max() - psi.min()), flush=True)
-
-    # (2) re-seed carriers from equilibrium node models (Potential now updated;
-    #     IntrinsicElectrons/Holes are charge-neutral, independent of Potential).
-    n_seed = ds.get_node_model_values(device=DEVICE, region=REGION, name="IntrinsicElectrons")
-    p_seed = ds.get_node_model_values(device=DEVICE, region=REGION, name="IntrinsicHoles")
-    ds.set_node_values(device=DEVICE, region=REGION, name="Electrons", values=n_seed)
-    ds.set_node_values(device=DEVICE, region=REGION, name="Holes", values=p_seed)
 
     # (3) coupled 3-variable Newton at 0 bias (density-scaled abs gate).
     _solve()

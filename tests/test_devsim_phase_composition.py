@@ -31,6 +31,7 @@ ds = pytest.importorskip("devsim")
 sc = pytest.importorskip("scipy.constants")
 from scipy.optimize import brentq                             # noqa: E402
 
+from dynameta.carriers import dc_solve as DC                  # noqa: E402
 from dynameta.carriers import eq_registry as _R               # noqa: E402
 from dynameta.carriers import physics_bipolar_dd as BP        # noqa: E402
 from dynameta.carriers import bipolar_options as BO           # noqa: E402
@@ -123,11 +124,10 @@ def _build(dev="cmp", *, options=OPTS, traps=(TRAP,), btbt=SILICON_HURKX, log=No
     for var, m in (("Potential", "_seed"), ("Electrons", "IntrinsicElectrons"),
                    ("Holes", "IntrinsicHoles")):
         ds.set_node_values(device=dev, region="b", name=var, values=_v(dev, m).tolist())
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.delete_by_name(dev, ceq)
-    _solve(1e10, 1e-8)
-    for ceq in ("ElectronContinuityEquation", "HoleContinuityEquation"):
-        _R.reapply_by_name(dev, ceq)
+    # the zero-bias quasi-equilibrium start (dc_solve.solve_equilibrium_start; until 2026-11-29 a frozen-carrier
+    # Poisson presolve, a Laplace start), then the zero-bias full solve. MEASURED 2026-11-29, Newton steps (start +
+    # full): 11 + 12 -> 13 + 1.
+    DC.solve_equilibrium_start(dev, "b")
     _solve()
     return dev
 
