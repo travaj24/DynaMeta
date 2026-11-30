@@ -427,6 +427,107 @@ def _solve_devices_only(device, abs_tol, rel_tol, max_iter):
                        used, abs_tol, dev_rel, rel_tol))
 
 
+# ---- a circuit relative test that survives a zero terminal current (2026-11-30) ------------------------------
+# DEVSIM tests a circuit unknown like a device one, |dx| / (|x| + 1e-10) < relative_error (ZERO_UNKNOWN_NOTE). For a
+# branch CURRENT ("<source>.I") that is ~0 -- an equilibrium bias, or two carriers' contact currents that cancel --
+# the test is |dI| < relative_error x 1e-10 A, and |dI| at convergence is the round-off of the terminal-current sum:
+# the exit is drawn by the last bits. MEASURED 2026-11-29 (tests/test_term_bookkeeping_v2.py, carrier="both" sink:
+# per-carrier contact currents 1.1e-5, their sum ~1e-22): the circuit's relative error random-walked over
+# 1.5e-13 .. 3.9e-13 for all 60 Newton steps at relative_error 1e-13 while every device test sat at ~3e-16.
+#
+# When the circuit current is the sum of carrier contact currents that cancel (equal and opposite electron and hole
+# currents), |dI| is the round-off of that sum, set by the size of the TERMS, not of the sum: the branch current is
+# tested against S = sum |I_c| over the carrier contact currents of the circuit-driven contacts,
+#   |dI| < rel_tol * max(|I| + 1e-10, S)
+# Without cancellation S ~ |I| and this is DEVSIM's test exactly; it is looser than DEVSIM's only by the factor
+# S / |I| the cancellation itself costs. At a TRUE equilibrium every carrier current is round-off too (S ~ 0) and the
+# test stays DEVSIM's: there the remedies of ZERO_UNKNOWN_NOTE apply (validation/devsim_noise.solve_zero_current).
+# Node VOLTAGES keep DEVSIM's test.
+# REJECTED scales, MEASURED 2026-11-30 on the carrier="both" slab: (1) the componentwise (Oettli-Prager) scale of the
+# contact edge fluxes, sum_v |dJ/dv| |v| = 5.9e9 A/m^2 (the majority-hole one-way streams, 2e7 each, and the potential
+# terms): at relative 1e-13 it would accept a current error of 6e-4 A/m^2, 50x the 1.1e-5 A/m^2 current of the
+# single-carrier case -- a looser test everywhere, not a resolution; (2) the backward error of the exported Jacobian's
+# circuit rows: get_matrix_and_rhs's KCL row of the contact node keeps a residual of 2.07e-7 (2 % of the carrier
+# currents) at a converged state, so it says nothing about convergence there.
+
+#: DEVSIM's suffix of a circuit unknown that is a branch current (voltage source, inductor)
+_BRANCH_CURRENT_SUFFIX = ".I"
+
+
+def circuit_unknown_converged(name: str, x: float, dx: float, rel_tol: float, current_scale) -> bool:
+    """The per-unknown circuit test of solve_zero_current_aware. A branch current (name ending '.I') passes when
+    |dx| < rel_tol * max(|x| + 1e-10, current_scale) -- current_scale the summed magnitude of the carrier contact
+    currents (_circuit_current_scale; None or 0 leaves DEVSIM's test). Any other unknown keeps DEVSIM's own
+    |dx| / (|x| + 1e-10) < rel_tol."""
+    ref = abs(x) + DEVSIM_REL_REGULARIZER
+    if name.endswith(_BRANCH_CURRENT_SUFFIX) and current_scale:
+        ref = max(ref, float(current_scale))
+    return abs(dx) < rel_tol * ref
+
+
+def _circuit_current_scale() -> float:
+    """S = sum of |get_contact_current| over every current-carrying equation of every circuit-driven contact of every
+    live device (one S for every branch current: the KCL rows are not mapped to sources here, so a multi-terminal
+    circuit uses the sum over its terminals)."""
+    total = 0.0
+    for dev in ds.get_device_list():
+        for contact in R.circuit_driven_contacts(dev):
+            for eq in ds.get_contact_equation_list(device=dev, contact=contact):
+                total += abs(float(ds.get_contact_current(device=dev, contact=contact, equation=eq)))
+    return total
+
+
+def solve_zero_current_aware(*, abs_tol=None, rel_tol: float, max_iter: int = 100) -> dict:
+    """DC Newton solve whose CIRCUIT relative test survives a zero terminal current (comment block above).
+
+    The devices are held to DEVSIM's own tests (absolute abs_tol -- default_abs_tol() when None -- and relative
+    rel_tol on every device); every circuit unknown to circuit_unknown_converged: a branch current to
+    |dI| < rel_tol max(|I| + 1e-10, S), S the summed magnitude of the circuit-driven contacts' carrier currents
+    (_circuit_current_scale), node voltages to DEVSIM's test. Without cancellation S ~ |I| and this is DEVSIM's test;
+    when the carrier currents cancel to a zero terminal current it is the test at the resolution that sum has. At a
+    TRUE equilibrium (every carrier current ~0) it stays DEVSIM's (comment block above). The iteration is DEVSIM's
+    Newton with its relative test lifted (_NO_RELATIVE_TEST); a state is accepted only after a call that took ONE
+    Newton step, so the circuit update is that step's (the difference of the circuit values around it). Without a
+    circuit the criterion is DEVSIM's.
+
+    Returns {"iterations", "device_relative_error", "current_scale", "circuit": {unknown: (x, dx)}}; raises
+    devsim.error ("Convergence failure! ...") after max_iter Newton steps, naming the unmet tests."""
+    from dynameta.carriers.physics_traps import kinetic_dc_form
+    if abs_tol is None:
+        abs_tol = default_abs_tol()
+    WP.ensure_dc_well_posed()
+    _memory_window_reset()
+    has_circuit = any(R.circuit_driven_contacts(d) for d in ds.get_device_list())
+    names = tuple(ds.get_circuit_node_list()) if has_circuit else ()  # ASSERTs fatally with no circuit
+    used, dev_rel, scale, unmet = 0, float("inf"), None, ()
+    while used < max_iter:
+        before = {n: float(ds.get_circuit_node_value(node=n)) for n in names}
+        with kinetic_dc_form():
+            info = XP.solve(type="dc", solver_type="direct", absolute_error=abs_tol,
+                            relative_error=_NO_RELATIVE_TEST, maximum_iterations=max_iter - used, info=True)
+        its = info.get("iterations") or ()
+        used += len(its)
+        if not info.get("converged", False) or not its:
+            break
+        if len(its) != 1:                                    # the circuit update is the LAST step's: take one more
+            continue
+        dev_rel = max(d["relative_error"] for d in its[-1]["devices"])
+        after = {n: float(ds.get_circuit_node_value(node=n)) for n in names}
+        circuit = {n: (after[n], after[n] - before[n]) for n in names}
+        scale = _circuit_current_scale() if names else None   # at THIS state (the currents converge with it)
+        unmet = tuple(n for n, (x, dx) in circuit.items()
+                      if not circuit_unknown_converged(n, x, dx, rel_tol, scale))
+        if dev_rel < rel_tol and not unmet:
+            for d in ds.get_device_list():
+                warn_if_solution_exceeds_fd_ceiling(d)
+                _memory_advisory(d)
+            return {"iterations": used, "device_relative_error": dev_rel, "current_scale": scale,
+                    "circuit": circuit}
+    raise ds.error("Convergence failure! (solve_zero_current_aware: {} Newton iterations, absolute_error={:.4g}; "
+                   "device relative error {:.3g} vs {:g}; circuit unknowns unmet: {}; current scale {})".format(
+                       used, abs_tol, dev_rel, rel_tol, ", ".join(unmet) or "none", scale))
+
+
 # A failed Newton is a STALL (worth the conditioning diagnosis) when it used every iteration and CAME
 # close to a solution (some iterate's relative update < _STALL_REL) -- the near-floating signature -- not
 # when it diverged or aborted early. The BEST iterate, not the last: along a near-null mode the update is
@@ -484,7 +585,9 @@ ZERO_UNKNOWN_NOTE = (
     "by symmetry. Every other test is met. Remedies: solve at a bias / reference away from the zero; or pass "
     "a relative_error above the reported floor and check the OTHER tests at the accepted iteration yourself "
     "(devsim.solve(info=True); validation/devsim_noise.solve_zero_current does this for a circuit at zero "
-    "current); or, for a circuit current, park the branch with a parallel DC current source.")
+    "current); for a circuit current that is ~0 because carrier currents cancel, dc_solve."
+    "solve_zero_current_aware (the current tested against the summed carrier currents); or, for a circuit "
+    "current, park the branch with a parallel DC current source.")
 
 
 def _unmet_tests(info, abs_tol, rel_tol) -> list:

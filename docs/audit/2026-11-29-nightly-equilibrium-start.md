@@ -157,3 +157,30 @@ see the PR.
 
 The frozen-carrier presolve recipe was copied into other test and validation harnesses. They are not failing, and
 converting them moves pinned Newton counts; that sweep is a separate change.
+
+**Done since (2026-11-30).** The sweep landed as PR #45. One fixture it could not convert, the term-bookkeeping
+uniform slab, exposed a third zero-unknown lottery. Its carrier="both" sink draws equal and opposite electron and
+hole contact currents (1.1e-5 A/m^2 each), so the circuit's branch current is ~1e-22, and DEVSIM's relative test
+on it, |dI| / (|I| + 1e-10) < 1e-13, is decided by round-off. Measured: from the quasi-equilibrium start it cycled
+over 1.5e-13 .. 3.9e-13 for all 60 steps; from the seed it passed in 3.
+
+`dc_solve.solve_zero_current_aware` replaces that test for branch currents with
+|dI| < rel_tol max(|I| + 1e-10, S), where S is the summed magnitude of the circuit-driven contacts' carrier
+currents. Devices and node voltages keep DEVSIM's tests. Without cancellation S is within 2 % of |I| here, so the
+test is DEVSIM's. Measured on the same slab:
+
+| Case | DEVSIM's test at 1e-13 | Zero-current-aware |
+|---|---|---|
+| carrier="both", QE start | 60 steps, not converged | 3 steps, \|dI\| / S = 6e-18 |
+| carrier="both", seed start | 3 steps | 3 steps, identical state |
+| single-carrier sinks | 2-3 steps, I = 1.107142e-5 | 3 steps, same I |
+
+Two other scales were measured and rejected. The componentwise scale of the contact edge fluxes is
+5.9e9 A/m^2 (majority one-way streams), which would accept a current error 50x the single-carrier current. The
+backward error of the exported Jacobian's circuit row is unusable: `get_matrix_and_rhs` leaves a KCL residual of
+2.07e-7 at a converged state.
+
+Not covered: at a TRUE equilibrium every carrier current is itself round-off (S ~ 0) and the test stays DEVSIM's.
+`validation/devsim_noise.solve_zero_current` (circuit test at a fixed 1e-3, device test checked) remains the
+remedy there. The slab fixture is back on the quasi-equilibrium start (tests/test_zero_current_aware.py,
+tests/test_term_bookkeeping_v2.py).

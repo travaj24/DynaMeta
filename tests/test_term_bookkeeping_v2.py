@@ -54,6 +54,7 @@ devsim = pytest.importorskip("devsim")
 V = pytest.importorskip("validation.devsim_noise")
 from scipy.constants import e as QE                          # noqa: E402
 
+from dynameta.carriers import dc_solve as DC                 # noqa: E402
 from dynameta.carriers import physics_bipolar_dd as BP       # noqa: E402
 
 ds = V.ds
@@ -79,18 +80,20 @@ def _vals(dev, name, region="bulk"):
 
 
 def _slab(dev, doping):
-    """Uniform 1-D Si slab [0, L], h = L/100, 'lo' grounded, 'hi' on circuit V1 (validation.devsim_noise).
-    Started from the built-in seed (presolve=False): on a uniform slab the seed is the equilibrium, and the old
-    frozen-carrier presolve returned it unchanged. NOT bipolar_1d's quasi-equilibrium start: MEASURED 2026-11-29,
-    from it the carrier="both" refutation's solve (relative 1e-13, its circuit current ~0 by symmetry) cycles on
-    the circuit's relative test (1.5e-13 .. 3.9e-13, ZERO_UNKNOWN_NOTE) for all 60 steps; from the old start it
-    took 4 steps, from the seed 5 -- that solve's exit is decided by round-off whatever the start."""
-    V.bipolar_1d(dev, [(0.0, H, "lo"), (L, H, "hi")], "%.6e" % doping, n_i=NI, tau=TAU, ae=1e8, presolve=False)
+    """Uniform 1-D Si slab [0, L], h = L/100, 'lo' grounded, 'hi' on circuit V1 (validation.devsim_noise), from
+    bipolar_1d's quasi-equilibrium start."""
+    V.bipolar_1d(dev, [(0.0, H, "lo"), (L, H, "hi")], "%.6e" % doping, n_i=NI, tau=TAU, ae=1e8)
     return dev
 
 
 def _solve():
-    V._solve(1e8, 1e-13, 60)
+    """Relative 1e-13 on the devices; the circuit by dc_solve.solve_zero_current_aware. The carrier="both" sink
+    makes the terminal current the difference of equal and opposite carrier currents (~1e-22 against 1.1e-5 A/m^2
+    each), where DEVSIM's own circuit test |dI| / (|I| + 1e-10) < 1e-13 is round-off-decided: MEASURED 2026-11-29/30,
+    from the quasi-equilibrium start it cycled over 1.5e-13 .. 3.9e-13 for all 60 steps, from the seed it met it in
+    3; the zero-current-aware test converges in 3 from both (|dI| / sum |I_c| ~ 6e-18)."""
+    with V.quiet():
+        DC.solve_zero_current_aware(abs_tol=1e8, rel_tol=1e-13, max_iter=60)
 
 
 def _neutral(doping):
