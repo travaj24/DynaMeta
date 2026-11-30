@@ -662,6 +662,8 @@ jobs:
     # + tests/test_equilibrium_start.py (2026-11-29: dc_solve.solve_equilibrium_start + the UMFPACK cap guard;
     #   docs/audit/2026-11-29-nightly-equilibrium-start.md): 7 tests, ~22 s serial MEASURED on the Windows dev box
     #   (5 devsim_isolated child interpreters).
+    # + tests/test_zero_current_aware.py, in PART 2 (2026-11-30: dc_solve.solve_zero_current_aware): 4 tests, ~10 s
+    #   serial MEASURED on the Windows dev box (3 devsim_isolated child interpreters).
     name: solvers-devsim (DEVSIM modules, part 1 of 2, py3.12)
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -726,7 +728,8 @@ jobs:
             tests/test_devsim_junction_band.py tests/test_carrier_native_grid.py tests/test_mesh_screening_grading.py \
             tests/test_equilibrium_charges.py tests/test_layered_edge_reference.py tests/test_layered_charges.py \
             tests/test_stacked3d_wiring.py tests/test_pipeline_native_tmm.py tests/test_kane_band_devsim.py \
-            tests/test_quasi_equilibrium.py tests/test_si_bundles_devsim.py tests/test_trap_noise.py
+            tests/test_quasi_equilibrium.py tests/test_si_bundles_devsim.py tests/test_trap_noise.py \
+            tests/test_zero_current_aware.py
 
   nightly:
     # WHERE THE WORK THE PR LEGS DROPPED ACTUALLY RUNS. Every "too slow for the PR tier" decision
