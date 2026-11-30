@@ -659,6 +659,9 @@ jobs:
     # 0.5-0.8x ratio quoted above (INFERRED), ~2x under each 40-min cap. Both jobs install the same stack (numba
     # for test_btbt_nonlocal_2d, mpmath for the closed-form oracles of wave7 / bipolar DG / SG flux). ADD A NEW
     # DEVSIM MODULE TO THE SHORTER OF THE TWO, with its measured time.
+    # + tests/test_equilibrium_start.py (2026-11-29: dc_solve.solve_equilibrium_start + the UMFPACK cap guard;
+    #   docs/audit/2026-11-29-nightly-equilibrium-start.md): 7 tests, ~22 s serial MEASURED on the Windows dev box
+    #   (5 devsim_isolated child interpreters).
     name: solvers-devsim (DEVSIM modules, part 1 of 2, py3.12)
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -690,7 +693,8 @@ jobs:
             tests/test_extended_precision_design.py tests/test_iii_v_presets_devsim.py tests/test_term_bookkeeping_v2.py \
             tests/test_dc_solve_abs_tol.py tests/test_well_posedness.py tests/test_devsim_noise_thermionic.py \
             tests/test_devsim_oxide_tunneling_sc.py tests/test_devsim_isolated.py tests/test_trap_kinetics.py \
-            tests/test_noise_hooge_mapping.py tests/test_devsim_noise_method.py
+            tests/test_noise_hooge_mapping.py tests/test_devsim_noise_method.py \
+            tests/test_equilibrium_start.py
 
   solvers-devsim-2:
     # Part 2 of the DEVSIM test modules: the split, its measured times and the add-here rule are in the

@@ -338,8 +338,10 @@ def test_corner_local_vs_nonlocal_measurement(fd):
     far one (it decays away from the corner), plus 0.5 % for the 1-D ratio's own mesh error at 0.5 nm (it
     moves by <= 0.6 % from 0.5 to 0.1 nm, measured). MEASURED: -0.9 / -0.3 / +1.8 % against budgets
     3.7 / 4.1 / 9.9 %. The flank window [c+5, c+25) fails the same budget (+9.3 / +7.7 / +20 %).
-    fd_default (the FD transport, default statistics, both devices and the 1-D reference; ~13 min, the FD
-    nonlocal device's equilibrium from the seed takes 186 Newton steps): MEASURED -1.0 / -0.3 / +1.8 % against
+    fd_default (the FD transport, default statistics, both devices and the 1-D reference; ~11 min. The FD nonlocal
+    device's equilibrium took 186 Newton steps here and > 400 on the CI runner from build_2d's old frozen-carrier
+    presolve, the nightly's "DC solve did not converge" of 2026-11-24 / 11-29; from its quasi-equilibrium start
+    19 closed steps + 1, docs/audit/2026-11-29-nightly-equilibrium-start.md): MEASURED -1.0 / -0.3 / +1.8 % against
     3.7 / 4.1 / 9.9 %; every ratio within 0.7 % of the Boltzmann run (audit note section 10)."""
     r = C.run_child("corner", h=0.5e-9, vr=[0.9, 1.5, 2.5], fd=fd, timeout=3600)
     p = C.run_child("zener", h=0.5e-9, vr=[0.9, 1.5, 2.5], xj=C.CORNER_C, length=C.CORNER_L, check=False, fd=fd)

@@ -85,9 +85,13 @@ Poisson), a lattice temperature for V_t, and a uniform generation G. The formula
 measured oracles live in carriers/bipolar_options.py and
 docs/audit/2026-11-03-devsim-recombination-bgn-ionization.md. options=None is byte-identical.
 
-Staged solve: see solve_bipolar_diode in validation/bipolar_diode.py:
-  (1) potential-only pre-solve (freeze carriers); (2) seed Electrons/Holes from the
-  Boltzmann equilibrium node models; (3) coupled 3-variable Newton; (4) bias ramp.
+Starting the solve: seed Potential / Electrons / Holes from setup_equilibrium_seed_models +
+equilibrium_seed_psi_expr (the built-in seed), then either the coupled 3-variable Newton directly (what
+the library builders do) or, for a robust zero-bias start, dc_solve.solve_equilibrium_start (both carriers
+closed on one quasi-Fermi level, solved, re-opened); then the bias ramp. AVOID a potential-only pre-solve
+with the carriers frozen at the seed (the recipe validation/bipolar_diode.py still shows): the seed is
+locally neutral, so that pre-solve is a Laplace problem that smears every junction's built-in step, and the
+coupled Newton from it wanders (docs/audit/2026-11-29-nightly-equilibrium-start.md).
   variable_update: Potential "log_damp", Electrons/Holes "positive".
 """
 
@@ -1513,6 +1517,15 @@ def setup_quasi_equilibrium_carrier(device: str, region: str, carrier: str, *, c
                 who, region, sp["var"], ", ".join(repr(c) for c in others), contact))
     if imref_shift is not None and imref_shift not in ds.get_parameter_list(device=device):
         raise ValueError("{}: imref_shift {!r} is not a device parameter".format(who, imref_shift))
+    from dynameta.carriers.physics_density_gradient import _contact_nodes
+    if _contact_nodes(device, region, contact).size == 0:
+        # 2026-11-29: the reference level is READ at the contact nodes (below); with none listed it was the mean
+        # of an empty array, a NaN offset in every row. MEASURED: DEVSIM lists no contact elements on a 2-D tensor
+        # mesh whose contact column lost its edges (the 0.25 nm lateral Zener of
+        # tests/test_devsim_btbt_resolution_2d.py: 2874 of 2880 triangles, no edge along the contact line)
+        raise ValueError("{}: DEVSIM lists no contact elements for contact {!r} on region {!r} "
+                         "(get_element_node_list), so the contact's quasi-Fermi level cannot be read; check the "
+                         "mesh at the contact".format(who, contact, region))
 
     from dynameta.carriers.physics_heterojunction import setup_log_activity
     fd = float(ds.get_parameter(device=device, region=region, name="fd_enhancement")) > 0.0
@@ -1537,7 +1550,6 @@ def setup_quasi_equilibrium_carrier(device: str, region: str, carrier: str, *, c
     ds.node_model(device=device, region=region, name=imref,
                   equation="({}) {} {}".format(psi_eff, "-" if s == "+" else "+", vt_act))
     # the fixed offset of the contact node's own quasi-Fermi level against its bias
-    from dynameta.carriers.physics_density_gradient import _contact_nodes
     idx = _contact_nodes(device, region, contact)
     phi_c = np.asarray(ds.get_node_model_values(device=device, region=region, name=imref))[idx]
     c_c = np.asarray(ds.get_node_model_values(device=device, region=region, name=sp["var"]))[idx]
