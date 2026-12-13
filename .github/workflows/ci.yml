@@ -432,6 +432,14 @@ jobs:
         # this branch's 31 files 405 s (496 passed) -- the job stays ~8 min of its 45-min cap. v0.14.0
         # adds test_gated_builder's ssac-gate child-process gate (2 cases, 33 s on Windows).
         #
+        # 2026-12-12: the surface-SHG modules -- test_shg_gap2d (2-D gap cavity), test_scattered_field_fem
+        # (solve_fem(return_field=) and ScatteredFieldFEM), test_layered_field (its CoefficientFunction
+        # cases), test_particle_on_film (the OCC builder) and test_shg_reciprocity (the emission driver;
+        # its quarter-versus-full-domain case is @slow). MEASURED locally, Windows py3.14, 2 threads, in
+        # that order: 13 s / 2 s / 1 s / 18.5 s / 50 s (49 s of the last is one module fixture).
+        # test_shg_sphere_oracle (Mie theory and the surface second harmonic of a sphere against the
+        # particle solver): 26 s.
+        #
         # NOT PINNED to an old release, deliberately (2026-09-14). ngsolve 6.2.2607 turned this leg
         # red every night from 2026-09-09 with a SIGSEGV (exit 139) in test_polarization_vocabulary.py.
         # The crash was NOT an ngsolve regression against this repo's physics: the `nightly` job
@@ -464,7 +472,10 @@ jobs:
             tests/test_rcwa_auto_formulation.py tests/test_fem_2d_tm_shared_kz.py \
             tests/test_quantum_film_cell.py tests/test_pmm_tensor_layer.py \
             tests/test_cross_route_uniform_film.py tests/test_fem_2d_tm_review_fixes.py \
-            tests/test_lumenairy_feature_detection.py tests/test_zero_order_extraction.py
+            tests/test_lumenairy_feature_detection.py tests/test_zero_order_extraction.py \
+            tests/test_shg_gap2d.py tests/test_scattered_field_fem.py tests/test_layered_field.py \
+            tests/test_particle_on_film.py tests/test_shg_reciprocity.py \
+            tests/test_shg_sphere_oracle.py
       - name: Run the FEM/DEVSIM validation smoke subset
         # The solver-backed oracles the smoke tier cannot reach at all (run_all's SMOKE set is
         # pure-numpy by construction). These two tokens select THREE scripts -- electrostatics_fem

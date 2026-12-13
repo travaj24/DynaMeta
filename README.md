@@ -307,4 +307,11 @@ Completed phases (linked as records):
 [docs/reliability_roadmap.md](docs/reliability_roadmap.md), and
 [docs/roadmap_phase5_stretch.md](docs/roadmap_phase5_stretch.md); the independent audit:
 [docs/audit/](docs/audit/). Material guides: [docs/dielectrics.md](docs/dielectrics.md) (gate
-dielectrics), [docs/enz_presets.md](docs/enz_presets.md) (ENZ material presets).
+dielectrics), [docs/enz_presets.md](docs/enz_presets.md) (ENZ material presets); Johnson-Christy gold
+and silver presets (`gold_johnson_christy`, `silver_johnson_christy`, plus `tabulated_nk_material` /
+`load_nk_table` for your own measured n, k) are documented in `dynameta/materials/noble_metal_presets.py`.
+Second-harmonic generation guides: [docs/shg_gap2d.md](docs/shg_gap2d.md) (2-D film-coupled gap
+cavity: sheet, metal-surface and bulk chi(2) sources),
+[docs/shg_reciprocity.md](docs/shg_reciprocity.md) (3-D particle on a film: emission into every
+direction by reciprocity) and [docs/chi2_tensor_format.md](docs/chi2_tensor_format.md) (the chi(2)
+tensor file format and its conventions).

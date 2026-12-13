@@ -163,6 +163,19 @@ def _probes():
         lambda v: _m("dynameta.optics.shg_fem").rudnick_stern_flat_sfg(
             2.4e15, 2.1e15, 40.0, 50.0, -20 + 1j, -18 + 1.1j, -5 + 0.5j, 1e-20,
             polarization=v)
+    # optics.layered_field: air / 250 nm eps = 4 film / glass, 20 deg (k0 in rad/nm, lengths in nm)
+    _LF_EPS, _LF_Z, _LF_K0 = [1.0, 4.0 + 0j, 2.25 + 0j], [250.0, 0.0], 2.0 * math.pi / (LAM * 1e9)
+    _LF_KPAR = _LF_K0 * math.sin(math.radians(20.0))
+    for _fn in ("stack_amplitudes", "reflection_amplitude", "reflectance_transmittance"):
+        P["dynameta.optics.layered_field." + _fn] = \
+            lambda v, _fn=_fn: getattr(_m("dynameta.optics.layered_field"), _fn)(
+                _LF_K0, _LF_KPAR, _LF_EPS, _LF_Z, v)
+    P["dynameta.optics.layered_field.plane_wave_field"] = \
+        lambda v: _m("dynameta.optics.layered_field").plane_wave_field(
+            [[10.0, 20.0, 100.0]], LAM, math.radians(20.0), 0.3, v, _LF_EPS, _LF_Z)
+    P["dynameta.optics.layered_field.plane_wave_cf"] = \
+        lambda v: _m("dynameta.optics.layered_field").plane_wave_cf(
+            LAM, math.radians(20.0), 0.3, v, _LF_EPS, _LF_Z)
     P["dynameta.optics.fdtd_nd.solve2d.solve_fdtd_2d_oblique"] = \
         lambda v: _m("dynameta.optics.fdtd_nd.solve2d").solve_fdtd_2d_oblique(
             None, period_x_m=4e-7, angle_deg=20.0, lambda_min_m=1e-6, lambda_max_m=1.6e-6,
@@ -366,8 +379,9 @@ def test_the_aliased_families_are_exactly_the_two_that_share_the_plane_of_incide
     assert aliased == {"sp", "tetm"}, aliased
     assert VOCABULARIES["sp"].alias_map == {"te": "s", "tm": "p"}
     assert VOCABULARIES["tetm"].alias_map == {"s": "te", "p": "tm"}
-    # 13 sp entry points inherit the widening + the 1 tetm grating entry point
-    assert len([ep for _v, ep in _ALIASED if _v == "sp"]) == 13
+    # 18 sp entry points inherit the widening (13 + the 5 of optics.layered_field, a planar-stack
+    # module that takes its labels through accept_pol) + the 1 tetm grating entry point
+    assert len([ep for _v, ep in _ALIASED if _v == "sp"]) == 18
     assert len([ep for _v, ep in _ALIASED if _v == "tetm"]) == 1
 
 

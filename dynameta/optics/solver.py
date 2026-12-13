@@ -699,6 +699,42 @@ def background_probe_pol(polarization, theta, phi=0.0):
     return (-math.sin(phi), math.cos(phi), 0.0)
 
 
+@dataclass
+class FEMField:
+    """The field of ONE finite-element solve on its mesh (solve_fem(return_field=True),
+    ScatteredFieldFEM.solve).
+
+    mesh, fes:  the mesh (coordinates in nm) and the HCurl space of the solve.
+    gfu:        the solved SCATTERED field (GridFunction on fes).
+    bg_field:   the analytic background the scattered field sits on (a CoefficientFunction).
+    order:      polynomial order of the space.
+    lambda_m, k0_per_nm:  vacuum wavelength (m) and wavenumber (1/nm).
+    mirror_class: (sx, sy) when the field was solved on a QUARTER domain and is the WHOLE physical
+                field there -- its eigenvalues under the mirrors x -> -x and y -> -y acting on a vector
+                field, (M_x E)(x, y, z) = (-E_x, E_y, E_z)(-x, y, z): +1 = natural wall (normal
+                component zero on it), -1 = Dirichlet wall (tangential components zero). None for a
+                full-domain field, a half cell, or one class part of a field that has several.
+
+    ``total`` = bg_field + gfu is the physical field for a unit-amplitude incident wave. It is NOT
+    valid inside a PML region (the coordinate stretch lives there), and the background of a
+    solve_fem call is the bare two-medium Fresnel field, so E outside the structure is only as good
+    as the PML. Evaluate it with ``mesh(x, y, z)`` (nm) or optics.particle_on_film.sample_field.
+    The object holds the GridFunction's vector (16 bytes per degree of freedom); it keeps the mesh
+    and space alive, but not the factorization."""
+    mesh:       object
+    fes:        object
+    gfu:        object
+    bg_field:   object
+    order:      int
+    lambda_m:   float
+    k0_per_nm:  float
+    mirror_class: "tuple | None" = None
+
+    @property
+    def total(self):
+        return self.bg_field + self.gfu
+
+
 def solve_fem(geo: OpticalGeometry, lambda_m: float,
                 eps_cf: ng.CoefficientFunction, optical: "OpticalSpec",
                 *, order: int = 2, n_super: complex = 1.0 + 0j,
@@ -706,10 +742,16 @@ def solve_fem(geo: OpticalGeometry, lambda_m: float,
                 sheet_bcs: "dict | None" = None, diagnostics: bool = True,
                 _reuse_fes=None, tensor_mirror_symmetric: bool = False,
                 cross_pol: bool = False,
-                factor_cache: "FEMFactorCache | None" = None) -> OpticalResult:
+                factor_cache: "FEMFactorCache | None" = None,
+                return_field: bool = False) -> "OpticalResult | tuple[OpticalResult, FEMField]":
     """Solve and extract reflection r/R and (if a transmitted wave reaches the
     substrate) transmission t/T. n_super/n_sub are the semi-infinite superstrate/
     substrate refractive indices = sqrt(eps).
+
+    return_field=True returns ``(OpticalResult, FEMField)``: the solved field on the mesh (space,
+    scattered GridFunction, analytic background) next to the usual result, for consumers that need
+    the field itself -- a nonlinear source built from the pump field, an overlap integral, a field
+    map. The OpticalResult is byte-identical to the return_field=False one; nothing is recomputed.
 
     R, T (and r/t) are the SPECULAR 0-ORDER (zeroth diffraction order) only -- _cell_average
     demodulates and integrates the field EXACTLY over each probe plane of the cell (a quadrature
@@ -1218,10 +1260,19 @@ def solve_fem(geo: OpticalGeometry, lambda_m: float,
             "all-orders total, or a sub-wavelength cell). Other causes: a lossy cladding (A_independent "
             "qualitative) or an extraction error. Treat R/T/A as suspect.".format(
                 A, A_independent, abs(A - A_independent)), FEMDiagnosticWarning, stacklevel=2)
-    return OpticalResult(r=r, R=R, phase_deg=float(np.degrees(np.angle(r))),
-                          solve_time_s=dt, t=t, T=T, A=A, A_independent=A_independent,
-                          R_flux=R_flux, T_flux=T_flux, per_region_absorption=per_region_A,
-                          fit_relres=fit_relres, r_cross=r_cross, linear_solver=_ls)
+    result = OpticalResult(r=r, R=R, phase_deg=float(np.degrees(np.angle(r))),
+                           solve_time_s=dt, t=t, T=T, A=A, A_independent=A_independent,
+                           R_flux=R_flux, T_flux=T_flux, per_region_absorption=per_region_A,
+                           fit_relres=fit_relres, r_cross=r_cross, linear_solver=_ls)
+    if return_field:
+        # a quarter cell at normal incidence holds a field of ONE mirror class: the wall whose normal
+        # is parallel to E is the Dirichlet one (see the symmetry-cell branch above)
+        _mc = None
+        if getattr(geo, "sym_x", False) and getattr(geo, "sym_y", False):
+            _mc = (-1, 1) if optical.polarization == "x" else (1, -1)
+        return result, FEMField(mesh=mesh, fes=fes, gfu=gfu, bg_field=E_bg, order=int(order),
+                                lambda_m=float(lambda_m), k0_per_nm=float(k0), mirror_class=_mc)
+    return result
 
 
 def solve_fem_pols(geo: OpticalGeometry, lambda_m: float, eps_cf: ng.CoefficientFunction,
@@ -1375,6 +1426,19 @@ def solve_fem_sourced(geo: OpticalGeometry, lambda_m: float,
             "sourced path has no UPML branch and mesh.SetPML's scalar coordinate stretch is wrong "
             "for an anisotropic medium. Use solve_fem (which builds the explicit UPML for tensor "
             "eps) for an incident-wave solve, or pass a scalar/diagonal eps here.")
+    if getattr(geo, "sym_x", False) or getattr(geo, "sym_y", False):
+        # This path builds ng.Periodic(HCurl(dirichlet="")) whatever the geometry. On a
+        # symmetry-reduced mesh (no periodic identification on the reduced axis) that leaves every
+        # symmetry wall NATURAL, i.e. it silently selects the one mirror class whose tangential E is
+        # free on both walls -- right for a source of exactly that parity and wrong for every other
+        # (a source of the opposite parity radiates nothing into it). The source's parity is not
+        # known here, so refuse; ScatteredFieldFEM takes the wall types explicitly.
+        raise NotImplementedError(
+            "solve_fem_sourced: a symmetry-reduced mesh (geo.sym_x={}, geo.sym_y={}) is not "
+            "supported -- this path leaves every symmetry wall natural, which is correct for only "
+            "one mirror class of source. Build the full periodic cell (Mesh3DSpec.symmetry='none'), "
+            "or use ScatteredFieldFEM, which takes the Dirichlet walls of each mirror class "
+            "explicitly.".format(bool(getattr(geo, "sym_x", False)), bool(getattr(geo, "sym_y", False))))
     _apply_fem_threads(optical)
     k0 = 2.0 * math.pi / (lambda_m * S)        # nm^-1
     mesh = geo.mesh
@@ -1556,6 +1620,292 @@ def solve_fem_sourced(geo: OpticalGeometry, lambda_m: float,
                           a_down=(None if a_down is None else complex(a_down)),
                           p_up=float(p_up), p_down=(None if p_down is None else float(p_down)),
                           solve_time_s=dt, relres=relres)
+
+
+class ScatteredFieldFEM:
+    """Scattered-field solves against a CALLER-SUPPLIED background, many right-hand sides on ONE
+    matrix.
+
+    solve_fem owns its background (the two-medium Fresnel plane wave), its lateral boundary (a
+    periodic or polarization-keyed symmetry cell) and its PML (top and bottom). This class is the
+    same curl-curl operator with those three handed in, for the problems solve_fem cannot pose:
+
+      * a background that is not the two-medium field -- the plane wave of an N-layer stack
+        (optics.layered_field), or ONE MIRROR-PARITY PART of an oblique plane wave;
+      * a lateral boundary that is not periodic -- an isolated scatterer inside a lateral PML, with
+        the symmetry walls of each mirror class named by the caller;
+      * many right-hand sides on one matrix -- e.g. one incoming plane wave per collection direction
+        of a reciprocity calculation. The matrix does not depend on the background, so the
+        factorization is built once and every solve() is one right-hand-side assembly (restricted
+        to ``source_regions``) plus one back-substitution.
+
+    Weak form (lengths in nm, exp(-i omega t)), E = E_bg + E_sc:
+
+        int curl E_sc . curl v - k0^2 eps E_sc . v  =  k0^2 int (eps - eps_bg) E_bg . v
+
+    where E_bg solves curl curl E_bg = k0^2 eps_bg E_bg everywhere, so the source lives only where
+    eps differs from eps_bg (the scatterer). The caller is responsible for that, and for E_bg
+    obeying every Dirichlet wall it names (tangential E_bg = 0 there): a background that violates
+    its wall is NOT corrected -- the scattered field gets a homogeneous wall condition.
+
+    Parameters
+    ----------
+    mesh, lambda_m, eps_cf, optical : as solve_fem (eps_cf SCALAR; a 3x3 tensor raises -- there is
+        no UPML branch here). ``optical`` supplies linear_solver / auto_direct_max_dofs / gmres_* /
+        num_threads; its incidence fields are ignored (the background carries the incidence).
+    eps_bg_cf : the background permittivity (CoefficientFunction or scalar).
+    order : polynomial order of the HCurl space.
+    dirichlet : '|'-joined boundary names carrying tangential E = 0 (PEC / odd-tangential mirror
+        walls). Every name must exist on the mesh (an unknown name is refused: netgen would
+        otherwise drop it silently and solve the natural-wall problem instead).
+    pml : sequence of ``(ngsolve.pml transformation, region pattern)`` applied with mesh.SetPML
+        BEFORE the space is built (a SetPML after the forms silently zeros the right-hand side).
+        mesh.SetPML is MESH-GLOBAL state: do not interleave solves that need different PMLs on the
+        same mesh object.
+    source_regions : '|'-joined region names containing every point where eps != eps_bg. None
+        integrates the right-hand side over the whole mesh (always correct, slower). CHECKED: a
+        named set that leaves eps != eps_bg anywhere else is refused (the source there would be lost).
+    source_bonus_intorder : extra quadrature order for the right-hand side (the background is an
+        analytic exponential, not a polynomial).
+    order_by_region : {region name: order} raising the polynomial order on the named regions above
+        the base ``order`` (their cells, faces and edges; a face or edge shared with a lower-order
+        region takes the higher order, so the space stays conforming). Second order is needed only
+        where the field is hard to represent (measurements below).
+    type1 : build the space with ngsolve's ``type1=True`` (Nedelec elements of the FIRST kind: the
+        highest-order gradient functions are left out). The curl -- and with it the wave -- is
+        resolved to the same order with about two thirds of the unknowns of the default space.
+        (Combined with order_by_region, the RAISED regions get the default, full space: measured on a
+        small box raised everywhere to order 2, 907 unknowns against 740 for uniform type1 and 1110
+        for the full space. Use one or the other.)
+
+    MEASURED 2026-12-12 on a film-coupled silver particle (3 nm gap, periodic quarter cell, 109k
+    elements, 10 threads, sparsecholesky unless noted); absorbed fraction / mean normal field in the
+    gap at two wavelengths on the flank and near the peak of the gap resonance:
+
+        space                                   unknowns   time    memory   1140 nm        1120 nm
+        order 1                                 261k        33 s    6 GB    0.945 / 37.7   0.758 / 34.5
+        order 1, order 2 in the gap column      496k       122 s   16 GB    0.949 / 37.8   0.748 / 34.3
+        the same + order 2 in the particle      614k       230 s   23 GB    0.957 / 38.0   0.734 / 34.0
+        order 2, type1                          702k       216 s   24 GB    0.962 / 38.1   0.733 / 34.0
+        order 2 (MKL-PARDISO)                  1052k      ~950 s   86 GB    0.961 / 38.1   0.735 / 34.0
+
+    sparsecholesky could not allocate the full second-order factorization ("bad array new length"),
+    with or without static condensation. So: order 1 is within ~1 % in the field (a few nm in the
+    resonance position); order 2 with type1=True reproduces these two integrated measures of full
+    second order at a quarter of its time and memory. That agreement needs a mesh that resolves the
+    field: on a grossly under-resolved test mesh (423 elements) the two order-2 spaces differ
+    pointwise by 6e-2. A pointwise (profile) comparison on the production mesh has not been made.
+
+    The matrix is complex SYMMETRIC (scalar eps, no Bloch phase), so linear_solver='auto' picks
+    NGSolve's LDL^T ('sparsecholesky') up to auto_direct_max_dofs and BDDC-GMRes above; a direct
+    factorization other than umfpack is accepted only at a direct solver's free-DOF residual
+    (<= 1e-8), checked on the first solve (every solve with check_every_solve=True). Memory: the
+    factorization (~27 kB per free DOF for sparsecholesky, measured on solve_fem) plus ONE
+    GridFunction -- solve() overwrites and returns the same GridFunction unless new_gridfunction=True,
+    so evaluate what you need from a solve before the next one. release() drops the factorization.
+
+    Measured 2026-12-12 on an isolated film-coupled particle (quarter domain, first order, 253k DOFs,
+    3 threads): factorization 76-93 s, then ~1 s per right-hand side including the field
+    evaluation."""
+
+    def __init__(self, mesh, lambda_m: float, eps_cf, optical: "OpticalSpec", *, eps_bg_cf,
+                 order: int = 2, dirichlet: str = "", pml=(), source_regions: "str | None" = None,
+                 source_bonus_intorder: int = 2, check_every_solve: bool = False,
+                 order_by_region: "dict | None" = None, type1: bool = False):
+        if tuple(getattr(eps_cf, "dims", ())) == (3, 3):
+            raise NotImplementedError(
+                "ScatteredFieldFEM: a TENSOR (3x3) eps is not supported -- mesh.SetPML's scalar "
+                "coordinate stretch is wrong for an anisotropic medium and there is no UPML branch "
+                "here (solve_fem has one for incident-wave solves).")
+        _apply_fem_threads(optical)
+        self.mesh = mesh
+        self.lambda_m = float(lambda_m)
+        self.k0 = 2.0 * math.pi / (self.lambda_m * S)             # nm^-1
+        self.order = int(order)
+        self.check_every_solve = bool(check_every_solve)
+        walls = [w for w in str(dirichlet).split("|") if w]
+        known = set(mesh.GetBoundaries())
+        missing = [w for w in walls if w not in known]
+        if missing:
+            raise ValueError(
+                "ScatteredFieldFEM: dirichlet wall(s) {} are not boundary names of this mesh (netgen "
+                "would drop them silently and solve the natural-wall problem). Boundaries present: {}."
+                .format(missing, sorted(known)))
+        if source_regions is not None:
+            mats = set(mesh.GetMaterials())
+            bad = [r for r in str(source_regions).split("|") if r and r not in mats]
+            if bad:
+                raise ValueError(
+                    "ScatteredFieldFEM: source_regions {} are not region names of this mesh (the "
+                    "right-hand side would silently lose them). Regions present: {}."
+                    .format(bad, sorted(mats)))
+        # ---- PML before the space and the forms (see solve_fem_sourced on the ordering) ----
+        self._pml_regions = []
+        _all_mats = set(mesh.GetMaterials())
+        for _trafo, _regions in pml:
+            _bad = [r for r in str(_regions).split("|") if r and r not in _all_mats]
+            if _bad or not str(_regions):
+                raise ValueError(
+                    "ScatteredFieldFEM: pml region(s) {} are not region names of this mesh (no PML "
+                    "would be set there and the outgoing field would reflect). Regions present: {}."
+                    .format(_bad or [str(_regions)], sorted(_all_mats)))
+            try:
+                mesh.UnSetPML(_regions)
+            except Exception:                                         # noqa: BLE001 (none set yet)
+                pass
+            mesh.SetPML(_trafo, _regions)
+            self._pml_regions.append(str(_regions))
+        self.type1 = bool(type1)
+        if self.type1:
+            self.fes = ng.HCurl(mesh, order=self.order, type1=True, complex=True, dirichlet="|".join(walls))
+        else:
+            self.fes = ng.HCurl(mesh, order=self.order, complex=True, dirichlet="|".join(walls))
+        self.order_by_region = {str(k): int(o) for k, o in (order_by_region or {}).items()}
+        if self.order_by_region:
+            mats = set(mesh.GetMaterials())
+            bad = sorted(r for r in self.order_by_region if r not in mats)
+            low = sorted(r for r, o in self.order_by_region.items() if o < self.order)
+            if bad or low:
+                raise ValueError(
+                    "ScatteredFieldFEM: order_by_region names unknown regions {} or orders below the "
+                    "base order {} on {}. Regions present: {}.".format(bad, self.order, low, sorted(mats)))
+            for el in self.fes.Elements(ng.VOL):
+                o = self.order_by_region.get(el.mat)
+                if o is not None and o > self.order:
+                    self.fes.SetOrder(ng.NodeId(ng.CELL, el.nr), o)
+                    for _f in el.faces:
+                        self.fes.SetOrder(_f, o)
+                    for _e in el.edges:
+                        self.fes.SetOrder(_e, o)
+            self.fes.UpdateDofTables()
+        self.max_order = max([self.order] + list(self.order_by_region.values()))
+        u, v = self.fes.TnT()
+        self._v = v
+        self.eps_cf = eps_cf
+        self.eps_bg_cf = (eps_bg_cf if isinstance(eps_bg_cf, ng.CoefficientFunction)
+                          else ng.CoefficientFunction(complex(eps_bg_cf)))
+        self._contrast = self.k0 ** 2 * (self.eps_cf - self.eps_bg_cf)
+        self._dx_src = (ng.dx(bonus_intorder=int(source_bonus_intorder)) if source_regions is None
+                        else ng.dx(definedon=mesh.Materials(str(source_regions)),
+                                   bonus_intorder=int(source_bonus_intorder)))
+        self.ndof = int(self.fes.ndof)
+        self.nfree = int(self.fes.FreeDofs().NumSet())
+        if source_regions is not None:
+            # the right-hand side is assembled on source_regions only: a contrast anywhere else would
+            # be a source silently dropped. Measure it (one integration; |.| because the Jacobian of
+            # a PML region is complex).
+            _src = {r for r in str(source_regions).split("|") if r}
+            _rest = "|".join(m for m in dict.fromkeys(mesh.GetMaterials()) if m not in _src)
+            if _rest:
+                _d = self.eps_cf - self.eps_bg_cf
+                _leak = abs(ng.Integrate(ng.Norm(_d) ** 2, mesh, definedon=mesh.Materials(_rest)))
+                _ref = abs(ng.Integrate(ng.Norm(self.eps_cf) ** 2, mesh, definedon=mesh.Materials(_rest)))
+                if not _leak <= 1e-20 * max(_ref, 1e-300):
+                    raise ValueError(
+                        "ScatteredFieldFEM: eps differs from eps_bg OUTSIDE source_regions={!r} "
+                        "(integrated |eps - eps_bg|^2 = {:.3g} of |eps|^2 = {:.3g} there): the "
+                        "right-hand side would lose that source. Name every region whose material "
+                        "differs from the background, or pass source_regions=None."
+                        .format(str(source_regions), _leak, _ref))
+
+        _ls = optical.linear_solver
+        self._explicit_sparsecholesky = (_ls == "sparsecholesky")
+        if _ls == "auto":
+            _ls = _auto_linear_solver(self.nfree, True, optical)
+        if _ls == "pardiso" and not pardiso_available():
+            _advise_once(
+                "pardiso_unavailable",
+                "linear_solver='pardiso' needs Intel MKL (`pip install mkl`, or the dynameta[pardiso] extra); "
+                "falling back to 'umfpack'. [reported once per process]")
+            _ls = "umfpack"
+        if _ls in ("ams", "hypre"):
+            _advise_once(
+                "ams_scattered",
+                "linear_solver='{}' is a solve_fem option; ScatteredFieldFEM uses 'bddc_gmres' instead. "
+                "[reported once per process]".format(_ls))
+            _ls = "bddc_gmres"
+        self._gmres_rtol = float(optical.gmres_rtol)
+        self._gmres_max_iter = int(optical.gmres_max_iter)
+
+        self._a = ng.BilinearForm(self.fes, symmetric=True)
+        self._a += (ng.curl(u) * ng.curl(v) - self.k0 ** 2 * self.eps_cf * (u * v)) * ng.dx
+        self._pre = ng.Preconditioner(self._a, "bddc") if _ls.startswith("bddc") else None
+        self._inv = None
+        t0 = time.time()
+        with ng.TaskManager():
+            self._a.Assemble()
+            if _ls in _DIRECT_SOLVERS:
+                self._inv = self._a.mat.Inverse(freedofs=self.fes.FreeDofs(), inverse=_ls)
+        self.factor_time_s = time.time() - t0
+        self.linear_solver = _ls
+        self._gfu = ng.GridFunction(self.fes)
+        self.relres = None                     # free-DOF relative residual of the last checked solve
+        self.n_solves = 0
+        self._residual_checked = False         # set by the first solve with a NON-ZERO right-hand side
+
+    def release(self) -> None:
+        """Drop the factorization (the object can no longer solve with a direct solver)."""
+        self._inv = None
+
+    def _apply_inverse(self, f, gfu) -> None:
+        if self.linear_solver in _DIRECT_SOLVERS:
+            if self._inv is None:
+                raise RuntimeError("ScatteredFieldFEM: the factorization was released; build a new solver.")
+            gfu.vec.data = self._inv * f.vec
+        elif self.linear_solver == "bddc_cg":
+            inv = ng.solvers.CGSolver(mat=self._a.mat, pre=self._pre.mat, tol=self._gmres_rtol,
+                                      maxiter=self._gmres_max_iter)
+            gfu.vec.data = inv * f.vec
+        else:                                   # bddc_gmres (reltol, not tol -- see solve_fem)
+            gfu.vec[:] = 0.0
+            ng.solvers.GMRes(A=self._a.mat, b=f.vec, pre=self._pre.mat, x=gfu.vec,
+                             reltol=self._gmres_rtol, maxsteps=self._gmres_max_iter, printrates=False)
+
+    def solve(self, bg_field, *, new_gridfunction: bool = False) -> FEMField:
+        """Solve for the scattered field of one background ``bg_field`` (a 3-component
+        CoefficientFunction satisfying the background equation and the Dirichlet walls). Returns an
+        FEMField whose ``total`` is the physical field. The GridFunction is REUSED by the next
+        solve() unless new_gridfunction=True."""
+        gfu = ng.GridFunction(self.fes) if new_gridfunction else self._gfu
+        f = ng.LinearForm(self.fes)
+        f += (self._contrast * (bg_field * self._v)) * self._dx_src
+        with ng.TaskManager():
+            f.Assemble()
+            self._apply_inverse(f, gfu)
+            # a zero right-hand side (a class the background does not project on) passes any residual
+            # test trivially, so the factorization stays unchecked until a real one comes
+            nonzero = float(np.linalg.norm(f.vec.FV().NumPy())) > 0.0
+            first = nonzero and not self._residual_checked
+            if first or self.check_every_solve or self.linear_solver not in _DIRECT_SOLVERS:
+                relres = _free_dof_relres(self._a, f, gfu, self.fes)
+                if self.linear_solver in _DIRECT_SOLVERS:
+                    if self.linear_solver != "umfpack" and not relres <= _SPARSECHOLESKY_RELRES_MAX:
+                        if self.linear_solver == "sparsecholesky" and self._explicit_sparsecholesky:
+                            raise RuntimeError(
+                                "ScatteredFieldFEM: linear_solver='sparsecholesky' relative residual "
+                                "{:.2e} > {:.0e} -- the factorization is not accurate for this matrix; "
+                                "use 'umfpack' or 'pardiso'.".format(relres, _SPARSECHOLESKY_RELRES_MAX))
+                        _advise_once(
+                            "direct_residual_" + self.linear_solver,
+                            "ScatteredFieldFEM: the '{}' factorization left relative residual {:.2e} > "
+                            "{:.0e}; re-solving with 'umfpack'. [reported once per process]".format(
+                                self.linear_solver, relres, _SPARSECHOLESKY_RELRES_MAX))
+                        self.linear_solver = "umfpack"
+                        self._inv = self._a.mat.Inverse(freedofs=self.fes.FreeDofs(), inverse="umfpack")
+                        gfu.vec.data = self._inv * f.vec
+                        relres = _free_dof_relres(self._a, f, gfu, self.fes)
+                elif not relres <= 1e-3:
+                    warnings.warn(
+                        "ScatteredFieldFEM: iterative solver '{}' did not converge (relative residual "
+                        "{:.2e} > 1e-3 after {} steps); the field is unreliable. Use a direct "
+                        "linear_solver or raise gmres_max_iter.".format(
+                            self.linear_solver, relres, self._gmres_max_iter),
+                        UnreliableResultWarning, stacklevel=2)
+                self.relres = float(relres)
+                self._residual_checked = self._residual_checked or nonzero
+        self.n_solves += 1
+        return FEMField(mesh=self.mesh, fes=self.fes, gfu=gfu, bg_field=bg_field, order=self.max_order,
+                        lambda_m=self.lambda_m, k0_per_nm=self.k0)
 
 
 def _refuse_grazing_port(kz, k0, region, n_med, kx, ky):
