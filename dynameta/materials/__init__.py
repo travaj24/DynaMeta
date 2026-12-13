@@ -42,6 +42,8 @@ __all__ = [
 # composition (materials.uniaxial_optical) are re-exported lazily (PEP 562, as dynameta.carriers does), so
 # that `import dynameta.materials` does not import them; dir() and `import *` list them.
 _LAZY_NAMES = {
+    "gold_johnson_christy": "noble_metal_presets", "silver_johnson_christy": "noble_metal_presets",
+    "tabulated_nk_material": "noble_metal_presets", "load_nk_table": "noble_metal_presets",
     "azo": "tco_presets", "gzo": "tco_presets", "in_cdo": "tco_presets", "ito": "tco_presets",
     "dual_gate_film_kwargs": "tco_presets", "wurtzite_polarization_charges": "tco_presets",
     "IonizedImpurityScattering": "oxide_scattering", "MasettiMobility": "oxide_scattering",

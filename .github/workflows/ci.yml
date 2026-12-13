@@ -399,7 +399,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,plot,solvers]"
       - name: Assert the solver stack really imported
-        run: python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__); print('devsim', devsim.__version__); print('gmsh ok')"
+        run: python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__); print('devsim', importlib.metadata.version('devsim')); print('gmsh ok')"
       - name: Run the ngsolve/devsim-gated test modules
         # The modules that mention ngsolve or devsim (29 listed here as of 2026-11-02; 25 at
         # first), MINUS the three that dominate the clock (test_fem_drivers > 300 s and test_graded_tensor_fem > 240 s run in the `nightly` job,
@@ -431,6 +431,14 @@ jobs:
         # 390-400 s for the same step on the runner (runs 41711437871 / 41699630892 / 41660301851), and
         # this branch's 31 files 405 s (496 passed) -- the job stays ~8 min of its 45-min cap. v0.14.0
         # adds test_gated_builder's ssac-gate child-process gate (2 cases, 33 s on Windows).
+        #
+        # 2026-12-12: the surface-SHG modules -- test_shg_gap2d (2-D gap cavity), test_scattered_field_fem
+        # (solve_fem(return_field=) and ScatteredFieldFEM), test_layered_field (its CoefficientFunction
+        # cases), test_particle_on_film (the OCC builder) and test_shg_reciprocity (the emission driver;
+        # its quarter-versus-full-domain case is @slow). MEASURED locally, Windows py3.14, 2 threads, in
+        # that order: 13 s / 2 s / 1 s / 18.5 s / 50 s (49 s of the last is one module fixture).
+        # test_shg_sphere_oracle (Mie theory and the surface second harmonic of a sphere against the
+        # particle solver): 26 s.
         #
         # NOT PINNED to an old release, deliberately (2026-09-14). ngsolve 6.2.2607 turned this leg
         # red every night from 2026-09-09 with a SIGSEGV (exit 139) in test_polarization_vocabulary.py.
@@ -464,7 +472,10 @@ jobs:
             tests/test_rcwa_auto_formulation.py tests/test_fem_2d_tm_shared_kz.py \
             tests/test_quantum_film_cell.py tests/test_pmm_tensor_layer.py \
             tests/test_cross_route_uniform_film.py tests/test_fem_2d_tm_review_fixes.py \
-            tests/test_lumenairy_feature_detection.py tests/test_zero_order_extraction.py
+            tests/test_lumenairy_feature_detection.py tests/test_zero_order_extraction.py \
+            tests/test_shg_gap2d.py tests/test_scattered_field_fem.py tests/test_layered_field.py \
+            tests/test_particle_on_film.py tests/test_shg_reciprocity.py \
+            tests/test_shg_sphere_oracle.py
       - name: Run the FEM/DEVSIM validation smoke subset
         # The solver-backed oracles the smoke tier cannot reach at all (run_all's SMOKE set is
         # pure-numpy by construction). These two tokens select THREE scripts -- electrostatics_fem
@@ -681,7 +692,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,plot,solvers,numba]" mpmath pytest-xdist
       - name: Assert the solver stack really imported
-        run: python -c "import ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', devsim.__version__); print('gmsh ok'); print('numba', numba.__version__)"
+        run: python -c "import importlib.metadata, ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', importlib.metadata.version('devsim')); print('gmsh ok'); print('numba', numba.__version__)"
       - name: Run the DEVSIM test modules, part 1 of 2 (v0.14 modules, noise, tunnelling, precision)
         run: |
           pytest -q -n 2 -m "not slow" \
@@ -718,7 +729,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,plot,solvers,numba]" mpmath pytest-xdist
       - name: Assert the solver stack really imported
-        run: python -c "import ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', devsim.__version__); print('gmsh ok'); print('numba', numba.__version__)"
+        run: python -c "import importlib.metadata, ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', importlib.metadata.version('devsim')); print('gmsh ok'); print('numba', numba.__version__)"
       - name: Run the DEVSIM test modules, part 2 of 2 (FD statistics, BTBT, junction band, v0.16 carrier path)
         run: |
           pytest -q -n 2 -m "not slow" \
@@ -811,7 +822,7 @@ jobs:
         # Same trip-wire logic as the other legs: a silently-partial install would turn most of
         # this job into skips, and in the non-smoke tiers run_all treats a skip as informational.
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (a) the @slow tests every PR leg deselects
         # The 12 `-m slow` tests (8 in test_soa.py, 1 each in test_harmonics.py, test_ringdown.py,
@@ -916,7 +927,7 @@ jobs:
         # Same trip-wire logic as the other legs: a silently-partial install would turn most of
         # this job into skips, and in the non-smoke tiers run_all treats a skip as informational.
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (a') the DEVSIM @slow cases
         run: |
@@ -961,7 +972,7 @@ jobs:
         # Same trip-wire logic as the other legs: a silently-partial install would turn most of
         # this job into skips, and in the non-smoke tiers run_all treats a skip as informational.
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (a2) the 2-D nonlocal BTBT @slow cases (numba)
         # (own job since 2026-11-14; numba is installed first here, this job runs nothing else)
@@ -1043,7 +1054,7 @@ jobs:
           pip install -e ".[dev,plot,solvers]" "h5py>=3.8" "zarr>=3" "jax>=0.11"
       - name: Assert the whole optional stack really imported
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (c2) full validation tier, shard ${{ matrix.shard }} of 6
         # tee the whole run to a file so the artifact step below has something to upload: the
