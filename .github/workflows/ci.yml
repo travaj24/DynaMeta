@@ -399,7 +399,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,plot,solvers]"
       - name: Assert the solver stack really imported
-        run: python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__); print('devsim', devsim.__version__); print('gmsh ok')"
+        run: python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__); print('devsim', importlib.metadata.version('devsim')); print('gmsh ok')"
       - name: Run the ngsolve/devsim-gated test modules
         # The modules that mention ngsolve or devsim (29 listed here as of 2026-11-02; 25 at
         # first), MINUS the three that dominate the clock (test_fem_drivers > 300 s and test_graded_tensor_fem > 240 s run in the `nightly` job,
@@ -692,7 +692,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,plot,solvers,numba]" mpmath pytest-xdist
       - name: Assert the solver stack really imported
-        run: python -c "import ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', devsim.__version__); print('gmsh ok'); print('numba', numba.__version__)"
+        run: python -c "import importlib.metadata, ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', importlib.metadata.version('devsim')); print('gmsh ok'); print('numba', numba.__version__)"
       - name: Run the DEVSIM test modules, part 1 of 2 (v0.14 modules, noise, tunnelling, precision)
         run: |
           pytest -q -n 2 -m "not slow" \
@@ -729,7 +729,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,plot,solvers,numba]" mpmath pytest-xdist
       - name: Assert the solver stack really imported
-        run: python -c "import ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', devsim.__version__); print('gmsh ok'); print('numba', numba.__version__)"
+        run: python -c "import importlib.metadata, ngsolve, devsim, gmsh, mpmath, numba; print('ngsolve', ngsolve.__version__); print('devsim', importlib.metadata.version('devsim')); print('gmsh ok'); print('numba', numba.__version__)"
       - name: Run the DEVSIM test modules, part 2 of 2 (FD statistics, BTBT, junction band, v0.16 carrier path)
         run: |
           pytest -q -n 2 -m "not slow" \
@@ -822,7 +822,7 @@ jobs:
         # Same trip-wire logic as the other legs: a silently-partial install would turn most of
         # this job into skips, and in the non-smoke tiers run_all treats a skip as informational.
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (a) the @slow tests every PR leg deselects
         # The 12 `-m slow` tests (8 in test_soa.py, 1 each in test_harmonics.py, test_ringdown.py,
@@ -927,7 +927,7 @@ jobs:
         # Same trip-wire logic as the other legs: a silently-partial install would turn most of
         # this job into skips, and in the non-smoke tiers run_all treats a skip as informational.
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (a') the DEVSIM @slow cases
         run: |
@@ -972,7 +972,7 @@ jobs:
         # Same trip-wire logic as the other legs: a silently-partial install would turn most of
         # this job into skips, and in the non-smoke tiers run_all treats a skip as informational.
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (a2) the 2-D nonlocal BTBT @slow cases (numba)
         # (own job since 2026-11-14; numba is installed first here, this job runs nothing else)
@@ -1054,7 +1054,7 @@ jobs:
           pip install -e ".[dev,plot,solvers]" "h5py>=3.8" "zarr>=3" "jax>=0.11"
       - name: Assert the whole optional stack really imported
         run: |
-          python -c "import ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', devsim.__version__, '| gmsh ok')"
+          python -c "import importlib.metadata, ngsolve, devsim, gmsh; print('ngsolve', ngsolve.__version__, '| devsim', importlib.metadata.version('devsim'), '| gmsh ok')"
           python -c "import h5py, zarr, jax; print('h5py', h5py.__version__, '| zarr', zarr.__version__, '| jax', jax.__version__)"
       - name: (c2) full validation tier, shard ${{ matrix.shard }} of 6
         # tee the whole run to a file so the artifact step below has something to upload: the
